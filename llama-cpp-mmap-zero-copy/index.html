@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang=en>
+<head>
+    <!-- so meta -->
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="HandheldFriendly" content="True">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5" />
+    <meta name="description" content="CPU 和 GPU 共用一份物理内存，模型权重为什么还要再复制一次？  在分析 llama.cpp 的推理流程时，笔者用 Instruments 和 Nsight Systems 分别记录了 Mac 与 Jetson Orin Nano 加载 Qwen3-4B 的过程。两台设备的 CPU 与 GPU 都共享系统内存，Metal 直接用映射的文件页创建了缓冲区，CUDA 却先分配了 2.32 Gi">
+<meta property="og:type" content="article">
+<meta property="og:title" content="记一次失败的适配｜从 mmap 零拷贝看统一内存架构">
+<meta property="og:url" content="http://example.com/llama-cpp-mmap-zero-copy/index.html">
+<meta property="og:site_name" content="BDWMS">
+<meta property="og:description" content="CPU 和 GPU 共用一份物理内存，模型权重为什么还要再复制一次？  在分析 llama.cpp 的推理流程时，笔者用 Instruments 和 Nsight Systems 分别记录了 Mac 与 Jetson Orin Nano 加载 Qwen3-4B 的过程。两台设备的 CPU 与 GPU 都共享系统内存，Metal 直接用映射的文件页创建了缓冲区，CUDA 却先分配了 2.32 Gi">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="http://example.com/images/llama-cpp/mmap-zero-copy/tail-view.svg">
+<meta property="og:image" content="http://example.com/images/llama-cpp/mmap-zero-copy/gb10-working-set.svg">
+<meta property="article:published_time" content="2026-12-15T14:09:13.000Z">
+<meta property="article:modified_time" content="2026-12-15T15:22:28.634Z">
+<meta property="article:author" content="bdwms">
+<meta property="article:tag" content="CUDA">
+<meta property="article:tag" content="统一内存">
+<meta property="article:tag" content="模型加载">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="http://example.com/images/llama-cpp/mmap-zero-copy/tail-view.svg">
+    
+    
+      
+        
+          <link rel="shortcut icon" href="/images/favicon.ico">
+        
+      
+      
+        
+          <link rel="icon" type="image/png" href="/images/favicon-192x192.png" sizes="192x192">
+        
+      
+      
+        
+          <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon.png">
+        
+      
+    
+    <!-- title -->
+    <title>记一次失败的适配｜从 mmap 零拷贝看统一内存架构</title>
+    <!-- async scripts -->
+    <!-- Google Analytics -->
+
+  <script async src="https://www.googletagmanager.com/gtag/js?id=UA-188330730-1"></script>
+  <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      gtag('js', new Date());
+      gtag('config', 'UA-188330730-1');
+  </script>
+
+
+    <!-- Umami Analytics -->
+
+
+    <!-- styles -->
+    
+<link rel="stylesheet" href="/css/style.css">
+
+    <!-- persian styles -->
+    
+    <!-- rss -->
+    
+    
+	<!-- mathjax -->
+	
+<!-- hexo injector head_end start --><link rel="stylesheet" href="/css/diagrams.css"><!-- hexo injector head_end end --><meta name="generator" content="Hexo 5.4.2"></head>
+
+<body class="max-width mx-auto px3 ltr">
+    
+      <div id="header-post">
+  <a id="menu-icon" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="menu-icon-tablet" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="top-icon-tablet" href="#" aria-label="Top" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');" style="display:none;"><i class="fa-solid fa-chevron-up fa-lg"></i></a>
+  <span id="menu">
+    <span id="nav">
+      <ul>
+        <!--
+       --><li><a href="/">Home</a></li><!--
+     --><!--
+       --><li><a href="/archives/">Writing</a></li><!--
+     --><!--
+       --><li><a href="/categories/">Category</a></li><!--
+     --><!--
+       --><li><a href="/about/">About</a></li><!--
+     --><!--
+       --><li><a href="/search/">Search</a></li><!--
+     -->
+      </ul>
+    </span>
+    <br/>
+    <span id="actions">
+      <ul>
+        
+        
+        <li><a class="icon" aria-label="Next post" href="/llama-cpp-on-device-inference-01-overview/"><i class="fa-solid fa-chevron-right" aria-hidden="true" onmouseover="$('#i-next').toggle();" onmouseout="$('#i-next').toggle();"></i></a></li>
+        
+        <li><a class="icon" aria-label="Back to top" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up" aria-hidden="true" onmouseover="$('#i-top').toggle();" onmouseout="$('#i-top').toggle();"></i></a></li>
+        <li><a class="icon" aria-label="Share post" href="#"><i class="fa-solid fa-share-alt" aria-hidden="true" onmouseover="$('#i-share').toggle();" onmouseout="$('#i-share').toggle();" onclick="$('#share').toggle();return false;"></i></a></li>
+      </ul>
+      <span id="i-prev" class="info" style="display:none;">Previous post</span>
+      <span id="i-next" class="info" style="display:none;">Next post</span>
+      <span id="i-top" class="info" style="display:none;">Back to top</span>
+      <span id="i-share" class="info" style="display:none;">Share post</span>
+    </span>
+    <br/>
+    <div id="share" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-mmap-zero-copy/"><i class="fab fa-facebook " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-mmap-zero-copy/&text=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-twitter " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-linkedin " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-mmap-zero-copy/&is_video=false&description=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-pinterest " aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=记一次失败的适配｜从 mmap 零拷贝看统一内存架构&body=Check out this article: http://example.com/llama-cpp-mmap-zero-copy/"><i class="fa-solid fa-envelope " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-get-pocket " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-reddit " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-stumbleupon " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-digg " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-mmap-zero-copy/&name=记一次失败的适配｜从 mmap 零拷贝看统一内存架构&description="><i class="fab fa-tumblr " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-mmap-zero-copy/&t=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-hacker-news " aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+    
+    
+      <div id="toc">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E4%B8%8E%E6%9D%83%E9%87%8D%E5%8A%A0%E8%BD%BD"><span class="toc-number">1.</span> <span class="toc-text">统一内存与权重加载</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%87%8F%E5%8C%96%E6%9D%83%E9%87%8D%E7%9A%84%E5%86%85%E5%AD%98%E5%B8%83%E5%B1%80"><span class="toc-number">2.</span> <span class="toc-text">量化权重的内存布局</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%9B%B8%E9%82%BB%E6%9D%83%E9%87%8D%E7%9A%84-72-%E5%AD%97%E8%8A%82"><span class="toc-number">2.1.</span> <span class="toc-text">相邻权重的 72 字节</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%8C%E4%B8%80%E6%AE%B5%E6%96%87%E4%BB%B6%E7%9A%84%E4%B8%A4%E4%B8%AA%E8%A7%86%E5%9B%BE"><span class="toc-number">2.2.</span> <span class="toc-text">同一段文件的两个视图</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9B%B6%E6%8B%B7%E8%B4%9D%E7%9A%84%E5%AE%9E%E7%8E%B0%E4%B8%8E%E9%AA%8C%E8%AF%81"><span class="toc-number">3.</span> <span class="toc-text">零拷贝的实现与验证</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8A%A0%E8%BD%BD%E5%99%A8%E4%B8%8E%E5%90%8E%E7%AB%AF%E7%9A%84%E5%88%86%E5%B7%A5"><span class="toc-number">3.1.</span> <span class="toc-text">加载器与后端的分工</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E%E4%B8%80%E4%BB%BD%E6%9F%A5%E8%AF%A2%E6%9D%83%E9%87%8D%E5%88%B0%E6%95%B4%E6%A8%A1%E5%9E%8B"><span class="toc-number">3.2.</span> <span class="toc-text">从一份查询权重到整模型</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8A%A0%E8%BD%BD%E4%B8%8E%E7%94%9F%E6%88%90%E8%80%97%E6%97%B6"><span class="toc-number">3.3.</span> <span class="toc-text">加载与生成耗时</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#DGX-Spark-%E4%B8%8A%E7%9A%84%E6%80%A7%E8%83%BD%E5%9B%9E%E9%80%80"><span class="toc-number">4.</span> <span class="toc-text">DGX Spark 上的性能回退</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E7%9A%84%E8%AE%BF%E9%97%AE%E6%9C%BA%E5%88%B6"><span class="toc-number">5.</span> <span class="toc-text">统一内存的访问机制</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#CUDA-%E7%9A%84%E6%8C%87%E9%92%88%E7%B1%BB%E5%9E%8B"><span class="toc-number">5.1.</span> <span class="toc-text">CUDA 的指针类型</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8D%95%E5%90%91%E4%B8%8E%E5%8F%8C%E5%90%91%E7%BC%93%E5%AD%98%E4%B8%80%E8%87%B4%E6%80%A7"><span class="toc-number">5.2.</span> <span class="toc-text">单向与双向缓存一致性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Orin-%E4%B8%8A%E7%BB%95%E8%BF%87-L2-%E7%9A%84%E6%84%8F%E5%A4%96%E6%94%B6%E7%9B%8A"><span class="toc-number">5.3.</span> <span class="toc-text">Orin 上绕过 L2 的意外收益</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#GB10-%E7%9A%84%E6%9D%83%E9%87%8D%E9%A2%84%E5%8F%96"><span class="toc-number">5.4.</span> <span class="toc-text">GB10 的权重预取</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#GB10-%E4%B8%8A%E7%9A%84-UVM-%E9%A9%B1%E5%8A%A8%E5%AE%9E%E9%AA%8C"><span class="toc-number">6.</span> <span class="toc-text">GB10 上的 UVM 驱动实验</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8F%AF%E7%BC%93%E5%AD%98%E4%B8%8E%E4%B8%80%E8%87%B4%E6%80%A7"><span class="toc-number">6.1.</span> <span class="toc-text">可缓存与一致性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%94%B9%E5%8F%98%E6%89%98%E7%AE%A1%E5%86%85%E5%AD%98%E7%9A%84%E6%98%A0%E5%B0%84%E5%B1%9E%E6%80%A7"><span class="toc-number">6.2.</span> <span class="toc-text">改变托管内存的映射属性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%86%85%E5%AD%98%E5%B8%A6%E5%AE%BD%E4%B8%8E-L2-%E7%BC%93%E5%AD%98%E6%B5%8B%E8%AF%95"><span class="toc-number">6.3.</span> <span class="toc-text">内存带宽与 L2 缓存测试</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Qwen3-8B-%E7%9A%84%E6%8E%A8%E7%90%86%E5%AF%B9%E7%85%A7"><span class="toc-number">6.4.</span> <span class="toc-text">Qwen3-8B 的推理对照</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%80%E8%87%B4%E6%80%A7%E8%AE%BF%E9%97%AE%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">6.5.</span> <span class="toc-text">一致性访问的代价</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">7.</span> <span class="toc-text">总结</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%99%84%E5%BD%95"><span class="toc-number">8.</span> <span class="toc-text">附录</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E7%9A%84%E6%94%AF%E6%8C%81%E6%A8%A1%E5%BC%8F"><span class="toc-number">8.1.</span> <span class="toc-text">统一内存的支持模式</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E6%9D%A1%E4%BB%B6"><span class="toc-number">8.2.</span> <span class="toc-text">实验条件</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8F%82%E8%80%83%E8%B5%84%E6%96%99"><span class="toc-number">9.</span> <span class="toc-text">参考资料</span></a></li></ol>
+      </div>
+    
+  </span>
+</div>
+
+    
+    <div class="content index py4 ">
+        
+        <article class="post h-entry" itemscope itemtype="http://schema.org/BlogPosting">
+  <header>
+    
+    <h1 class="posttitle p-name" itemprop="name headline">
+        记一次失败的适配｜从 mmap 零拷贝看统一内存架构
+    </h1>
+
+
+
+    <div class="meta">
+      <span class="author p-author h-card" itemprop="author" itemscope itemtype="http://schema.org/Person">
+        <span class="p-name" itemprop="name">bdwms</span>
+      </span>
+      
+    <div class="postdate">
+      
+        <time datetime="2026-12-15T14:09:13.000Z" class="dt-published" itemprop="datePublished">2026-12-15</time>
+        
+      
+    </div>
+
+
+      
+    <div class="article-category">
+        <i class="fa-solid fa-archive"></i>
+        <a class="category-link" href="/categories/llama-cpp/">llama.cpp</a>
+    </div>
+
+
+      
+    <div class="article-tag">
+        <i class="fa-solid fa-tag"></i>
+        <a class="p-category" href="/tags/CUDA/" rel="tag">CUDA</a>, <a class="p-category" href="/tags/%E6%A8%A1%E5%9E%8B%E5%8A%A0%E8%BD%BD/" rel="tag">模型加载</a>, <a class="p-category" href="/tags/%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98/" rel="tag">统一内存</a>
+    </div>
+
+
+    </div>
+  </header>
+  
+
+  <div class="content e-content" itemprop="articleBody">
+    <blockquote>
+<p>CPU 和 GPU 共用一份物理内存，模型权重为什么还要再复制一次？</p>
+</blockquote>
+<p>在<a target="_blank" rel="noopener" href="https://bdwms.site/llama-cpp-on-device-inference-01-overview/">分析 llama.cpp 的推理流程</a>时，笔者用 Instruments 和 Nsight Systems 分别记录了 Mac 与 Jetson Orin Nano 加载 Qwen3-4B 的过程。两台设备的 CPU 与 GPU 都共享系统内存，Metal 直接用映射的文件页创建了缓冲区，CUDA 却先分配了 2.32 GiB 设备内存，再将权重逐一复制进去。</p>
+<p>这块缓冲区接近 Orin Nano 整机内存的三成。权重在推理期间只读，若能让 CUDA 直接使用文件页，就可以省下这份副本。笔者希望在不改动算子的前提下，保留原有的推理速度。</p>
+<p>在 Orin 上，省去这次复制对生成速度几乎没有影响。同一套实现移植到 DGX Spark 后，直接映射组的生成速度却比同机的复制组低了约 24%。</p>
+<h2 id="统一内存与权重加载"><a href="#统一内存与权重加载" class="headerlink" title="统一内存与权重加载"></a>统一内存与权重加载</h2><p><code>mmap</code> 将文件的一段内容映射到进程的虚拟地址空间。以 Qwen3-4B 第 0 层的查询权重 <code>blk.0.attn_q.weight</code> 为例，加载器将映射基址与文件偏移相加，就可以得到这份权重在进程中的起始地址。</p>
+<p>查询投影由 GPU 执行时，算子通过设备缓冲区访问这份权重。加载器可以将数据复制到新分配的缓冲区，也可以让缓冲区直接引用文件页。本文所说的零拷贝，指后一种做法。冷启动仍需从存储设备读入文件。</p>
+<p>在 llama.cpp v1.0.0 中，Metal 后端将映射区间按页对齐，调用 <code>newBufferWithBytesNoCopy</code> 创建 <code>Shared</code> 缓冲区。CPU 和 GPU 访问同一份数据。<sup><a href="#ref-1">[1]</a></sup></p>
+<p>笔者在 Mac mini（Apple M6）上用同一个内核顺序读取 GGUF 中的 512 MiB 数据。直接读取映射页的吞吐为 148.0 GB&#x2F;s，复制到独立分配的 <code>Shared</code> 和 <code>Private</code> 缓冲区后，分别为 148.0 和 147.9 GB&#x2F;s。就这次测试而言，复制没有带来读取带宽上的收益。</p>
+<p>同一版本的 CUDA 后端将 <code>buffer_from_host_ptr</code> 设为 false。即使启用 <code>mmap</code>，加载器也只将映射地址作为复制的源地址。算子读取的是 <code>cudaMalloc</code> 分配的设备内存。<sup><a href="#ref-2">[2]</a></sup></p>
+<p>在支持主机内存注册和映射的设备上，CUDA 允许通过 <code>cudaHostRegister</code> 注册已有区间，再由 <code>cudaHostGetDevicePointer</code> 取得设备指针。两个地址的数值可以不同，指向的仍是同一份数据。</p>
+<p>笔者最初以为，只需替 CUDA 后端补上这段逻辑。查阅 llama.cpp PR #22120 和 ggml Issue #1495 时，才注意到一个问题。即使 GPU 能读到权重的第一个字节，最后一次读取也可能越过权重的末尾。<sup><a href="#ref-3">[3]</a></sup></p>
+<h2 id="量化权重的内存布局"><a href="#量化权重的内存布局" class="headerlink" title="量化权重的内存布局"></a>量化权重的内存布局</h2><h3 id="相邻权重的-72-字节"><a href="#相邻权重的-72-字节" class="headerlink" title="相邻权重的 72 字节"></a>相邻权重的 72 字节</h3><p>对于部分量化矩阵乘法，CUDA 内核按块读取输入。为处理最后一块，CUDA 分配器在量化张量的第一维长度不是 512 的整数倍时，会为整个张量的末尾额外预留空间，并在初始化时清零。<sup><a href="#ref-2">[2]</a></sup></p>
+<p>例如，某个 <code>Q4_0</code> 权重的第一维有 896 个元素，距 1024 还差 128 个。每 32 个元素编码为 18 字节，张量末尾需要再补 72 字节。这里仅在整个张量末尾补一次，各行的步长保持不变。</p>
+<p>独立分配缓冲区时，这 72 字节由分配器提供。GGUF 文件按自身的对齐规则组织权重，紧跟在权重 A 后面的 72 字节，可能已经属于权重 B。多注册一页可以让 GPU 访问到这段地址，却无法保证读到的是零。</p>
+<p>笔者一度尝试逐页记录张量占用的区间，再按冲突情况决定哪些页可以合并注册。即使找出了所有冲突，原映射中的这 72 字节依然只有一份。A 需要全零，B 需要原值。</p>
+<h3 id="同一段文件的两个视图"><a href="#同一段文件的两个视图" class="headerlink" title="同一段文件的两个视图"></a>同一段文件的两个视图</h3><p>一个文件偏移可以对应多个虚拟地址。保留 B 所在的原映射，单独为 A 建立 <code>MAP_PRIVATE</code> 视图，就可以只在 A 的视图中写零。</p>
+<p><a href="/images/llama-cpp/mmap-zero-copy/tail-view.svg"><img src="/images/llama-cpp/mmap-zero-copy/tail-view.svg" alt="同一页在原映射和 A 的私有映射中呈现不同的尾部"></a></p>
+<p style="margin:0.5em auto 1.5em;text-align:center;line-height:1.55"><span style="font-weight:600">图 1　权重 A 与 B 共用文件页时的尾部补零</span><br><small>图中仅画出最后一页。A 与 B 分别通过各自绑定的地址访问数据。</small></p>
+
+<p>建立私有映射时，无须先复制整个张量，未修改的文件页仍可共享。向 A 有效数据之后的填充区写零时，操作系统为发生写入的页面建立私有副本，这就是写时复制（Copy-on-Write，COW）。如果需要补零的部分跨过页边界，后续空间由匿名零页提供。完成后，再将整个视图改为只读。</p>
+<p>CUDA 分别注册这两个视图。A 的设备指针来自私有映射，B 的设备指针来自原映射。算子按各自绑定的地址取数，无须感知二者曾经共用一个文件页。</p>
+<h2 id="零拷贝的实现与验证"><a href="#零拷贝的实现与验证" class="headerlink" title="零拷贝的实现与验证"></a>零拷贝的实现与验证</h2><h3 id="加载器与后端的分工"><a href="#加载器与后端的分工" class="headerlink" title="加载器与后端的分工"></a>加载器与后端的分工</h3><p>尾部需要补多少字节，由 CUDA 算子的读取方式决定。为避免在加载器中再维护一套布局规则，笔者直接沿用后端计算的分配大小。<sup><a href="#ref-4">[4]</a></sup></p>
+<ol>
+<li>CUDA 后端给出地址对齐要求。后端所需的分配大小减去 <code>ggml_nbytes(t)</code>，即为本次导入需要补零的长度。</li>
+<li>加载器按文件分片合并相邻或重叠的普通页区间，每段注册一次。需要补零的张量单独建立私有视图，分别注册。</li>
+<li>在分配常规缓冲区前绑定导入成功的张量。<code>load_all_data()</code> 跳过这些张量的上传，其余张量仍走原有的复制路径。释放时先注销，再解除映射。</li>
+</ol>
+<h3 id="从一份查询权重到整模型"><a href="#从一份查询权重到整模型" class="headerlink" title="从一份查询权重到整模型"></a>从一份查询权重到整模型</h3><p>Qwen3-4B 每层的查询权重占 5.625 MiB，36 层共 202.5 MiB。只改动这组权重，Nsight Systems 中应当恰好少 36 次上传。</p>
+<p>固定使用 <code>mmap</code>，主机到设备的复制从 494 次降至 458 次，少传了 202.5 MiB。相同输入下，16 个生成位置的全词表分数（logits）逐字节一致。</p>
+<p>查询权重的第一维为 2560，恰好能被 512 整除。为验证尾部补零，笔者又用 Qwen2.5-1.5B 测试了 28 份需要私有尾页的权重，并检查了文件末尾补零和注册失败时的回退。</p>
+<p>少传 202.5 MiB，整机就能省下同样多的内存吗？复制完成后，系统可以回收干净的文件页，直接注册的页面则须保持有效。</p>
+<p>在上述 36 份权重的六轮冷启动对照中，直接映射组的最低可用内存（<code>MemAvailable</code>）比映射后复制组高出 214 MiB（中位数）。若把页缓存也计入占用，六轮中有两轮的峰值反而升高。</p>
+<h3 id="加载与生成耗时"><a href="#加载与生成耗时" class="headerlink" title="加载与生成耗时"></a>加载与生成耗时</h3><p>在 Orin Nano 上将直接映射扩展到整模型后，笔者用 Qwen3-8B Q4_K_M 对比了默认读取（<code>-lm none</code>）和直接导入。<sup><a href="#ref-3">[3]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>Orin Nano，Qwen3-8B</th>
+<th align="right">普通读取后复制</th>
+<th align="right">直接导入文件映射</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>热缓存加载耗时</td>
+<td align="right">2.36 s</td>
+<td align="right">1.35 s</td>
+</tr>
+<tr>
+<td>Decode 吞吐</td>
+<td align="right">15.51 token&#x2F;s</td>
+<td align="right">15.66 token&#x2F;s</td>
+</tr>
+</tbody></table>
+<p>文件页已驻留时，加载时间缩短了约 43%，生成速度基本持平。冷启动仍需读取文件，未观察到同等幅度的收益。</p>
+<h2 id="DGX-Spark-上的性能回退"><a href="#DGX-Spark-上的性能回退" class="headerlink" title="DGX Spark 上的性能回退"></a>DGX Spark 上的性能回退</h2><p>在 DGX Spark（GB10）上，笔者用 Qwen2.5-0.5B Q4_0 对比了两种加载方式。将权重复制到 CUDA 设备内存时，Decode 吞吐为 476.3 token&#x2F;s。直接注册 GGUF 文件页、让 GPU 从映射中读取权重后，吞吐降至 362.4 token&#x2F;s，下降约 24%。<sup><a href="#ref-3">[3]</a></sup></p>
+<p>当时 GPU 未锁频，机器上还有其他服务运行。现有记录中缺少逐算子耗时和缓存计数器数据，无法将这次降速归因于某个算子或某一级缓存。</p>
+<p>文件页和设备内存都位于 GB10 的系统 DRAM 中。GPU 访问这两类内存时，区别在哪里？</p>
+<h2 id="统一内存的访问机制"><a href="#统一内存的访问机制" class="headerlink" title="统一内存的访问机制"></a>统一内存的访问机制</h2><h3 id="CUDA-的指针类型"><a href="#CUDA-的指针类型" class="headerlink" title="CUDA 的指针类型"></a>CUDA 的指针类型</h3><p>统一内存架构（UMA）描述 CPU 和 GPU 如何共用物理内存。CUDA Unified Memory 则是一套让不同处理器访问和管理同一块内存的编程模型。</p>
+<p>以 GGUF 为例，注册文件页没有改变文件内容，却可以改变 <code>cudaPointerGetAttributes</code> 返回的指针类型。<sup><a href="#ref-5">[5]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>Memory Type</th>
+<th>对应枚举与实例</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Unregistered host memory</td>
+<td><code>cudaMemoryTypeUnregistered</code><br>尚未注册的普通文件映射</td>
+</tr>
+<tr>
+<td>Host memory</td>
+<td><code>cudaMemoryTypeHost</code><br>锁页中转区或已注册的文件页</td>
+</tr>
+<tr>
+<td>Device memory</td>
+<td><code>cudaMemoryTypeDevice</code><br><code>cudaMalloc</code> 分配的权重缓冲区</td>
+</tr>
+<tr>
+<td>Managed memory</td>
+<td><code>cudaMemoryTypeManaged</code><br>驱动实验中用 <code>cudaMallocManaged</code> 分配的权重</td>
+</tr>
+</tbody></table>
+<p>加载器申请的锁页中转区和注册的文件页都属于 Host memory。《CUDA for Tegra》将二者分为 Pinned host memory 和 Registered host memory，因为 GPU 对它们的缓存行为可能不同。<sup><a href="#ref-6">[6]</a></sup></p>
+<p>这台 Orin 的 GPU 需要先注册文件页才能直接访问。GB10 则支持使用主机页表访问系统内存。两台设备的注册方式及 CUDA 对统一内存的四种支持模式见附录。</p>
+<h3 id="单向与双向缓存一致性"><a href="#单向与双向缓存一致性" class="headerlink" title="单向与双向缓存一致性"></a>单向与双向缓存一致性</h3><p>CPU 写入数据后，新值可能仍在 CPU 缓存中。若 GPU 此时只从 DRAM 取数，就会读到旧值。</p>
+<p>Orin 支持单向一致性（I&#x2F;O Coherency），GPU 能读到 CPU 缓存中的更新，反向访问没有对等保证。在这台 Orin 上，GPU 不会将注册的主机内存缓存在 L2 中。<code>ReadOnly</code> 限制的是写入权限，缓存行为取决于平台和映射方式。<sup><a href="#ref-6">[6]</a></sup></p>
+<p>双向一致性（Sysmem Full Coherency）进一步允许 CPU 读到 GPU 缓存中的更新。两端都能缓存同一份数据，由硬件维护一致性，应用仍要同步读写顺序。《CUDA for Tegra》也指出，维护完全一致性可能带来额外开销。<sup><a href="#ref-6">[6]</a></sup></p>
+<h3 id="Orin-上绕过-L2-的意外收益"><a href="#Orin-上绕过-L2-的意外收益" class="headerlink" title="Orin 上绕过 L2 的意外收益"></a>Orin 上绕过 L2 的意外收益</h3><p>Orin Nano 的 GPU 只有 2 MiB L2 缓存，Qwen3-4B 第 0 层的查询权重就有 5.625 MiB。下一个 token 再次使用它之前，GPU 已经读过后面各层的权重。相比之下，紧接着执行的归一化、量化等算子还会用到刚刚生成的激活数据。</p>
+<p>在 Qwen3-4B 的采集记录中，紧随大权重读取的部分 <code>quantize_q8_1</code>、<code>rms_norm</code> 和 <code>flash_attn</code> 调用耗时缩短了 13% 至 36%，不紧随权重读取的对照组变化不到 1%。笔者怀疑，权重绕过 L2，恰好减少了对这些热数据的驱逐。</p>
+<p>为验证这一点，笔者先反复读取设备内存中的 64 KiB 数组，再顺序扫过另一块缓冲区，最后沿随机地址链重读原数组。每次读取的结果决定下一个地址，用 <code>ld.global.cg</code> 绕过 L1，记录最后一遍每次读取的平均 GPU 周期数。五种条件随机交错，各测 60 次，取中位数。<sup><a href="#ref-7">[7]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>两次访问间插入的读取</th>
+<th align="right">扫描 Device memory</th>
+<th align="right">扫描 Registered host memory</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>不插入读取</td>
+<td align="right">192</td>
+<td align="right">192</td>
+</tr>
+<tr>
+<td>扫描 64 KiB</td>
+<td align="right">192</td>
+<td align="right">192</td>
+</tr>
+<tr>
+<td>扫描 16 MiB</td>
+<td align="right">838</td>
+<td align="right">192</td>
+</tr>
+</tbody></table>
+<p>扫描 16 MiB 设备内存后，重读原数组的代价从 192 升至 838 个周期。换成注册文件页，仍为 192 个周期。权重绕过 L2，反而有利于保留后续算子需要的热数据。</p>
+<h3 id="GB10-的权重预取"><a href="#GB10-的权重预取" class="headerlink" title="GB10 的权重预取"></a>GB10 的权重预取</h3><p>即使一块权重只读一次，算子也可以提前将它取到 L2，让读取与计算重叠。llama.cpp v1.0.0 为 DGX Spark 的量化矩阵向量乘法（MMVQ）专门做了这项优化。<sup><a href="#ref-8">[8]</a></sup></p>
+<p>以 GB10 为编译目标时，<code>mmvq.cu</code> 会通过 <code>prefetch.global.L2</code> 请求后续迭代的权重。<code>Q4_0</code> 和 <code>Q4_K</code> 提前两轮，<code>Q6_K</code> 提前一轮。现有的生成吞吐数据无法单独衡量预取的收益。</p>
+<h2 id="GB10-上的-UVM-驱动实验"><a href="#GB10-上的-UVM-驱动实验" class="headerlink" title="GB10 上的 UVM 驱动实验"></a>GB10 上的 UVM 驱动实验</h2><h3 id="可缓存与一致性"><a href="#可缓存与一致性" class="headerlink" title="可缓存与一致性"></a>可缓存与一致性</h3><p>《DGX Spark 移植指南》指出，CPU 和其他 I&#x2F;O 设备无法以一致的方式访问 <code>cudaMalloc</code> 返回的设备内存。<sup><a href="#ref-9">[9]</a></sup> 对于需要与 CPU 共享的内存，GPU 的访问方式又由什么决定？</p>
+<p>结合实验后在 NVIDIA 开发者论坛的讨论，可以在 580.178.04 版开源驱动中看到两处独立的判断。<sup><a href="#ref-10">[10]</a></sup><sup><a href="#ref-11">[11]</a></sup></p>
+<ul>
+<li><code>gpu_should_cache_sysmem()</code> 根据设备能力决定是否为系统内存设置可缓存标志。</li>
+<li>统一虚拟内存（UVM）驱动为驻留在 CPU 侧的页选择访问路径时，默认使用 <code>UVM_APERTURE_SYS</code>。GPU 页表项还区分一致与非一致的系统内存访问。</li>
+</ul>
+<p>缓存策略决定 GPU 能否将数据留在缓存中，一致性则约束不同处理器如何看到彼此的更新。对于已经允许缓存的内存，改变访问路径会怎样影响读取性能？</p>
+<h3 id="改变托管内存的映射属性"><a href="#改变托管内存的映射属性" class="headerlink" title="改变托管内存的映射属性"></a>改变托管内存的映射属性</h3><p>为使分配经过 UVM 驱动处理，笔者将实验对象换成 <code>cudaMallocManaged</code> 分配的托管内存，以 <code>cudaMalloc</code> 分配的设备内存作为参照。这次实验没有改动前面直接注册的 GGUF 文件页。</p>
+<p>笔者在 GB10 上编译、签名并加载了实验性的 <code>nvidia-uvm.ko</code>。模块提供了两种设置。<sup><a href="#ref-10">[10]</a></sup></p>
+<ul>
+<li>Mode 0 沿用驱动默认的映射策略。</li>
+<li>Mode 3 将模块处理的一组系统内存映射设为 <code>SYS_NON_COHERENT</code>，同时指定 L2 可缓存。</li>
+</ul>
+<h3 id="内存带宽与-L2-缓存测试"><a href="#内存带宽与-L2-缓存测试" class="headerlink" title="内存带宽与 L2 缓存测试"></a>内存带宽与 L2 缓存测试</h3><p>第一项微基准顺序读取 512 MiB 数据，测量大块数据的持续读取带宽。第二项反复读取同一段数据，观察缓存对读取吞吐的影响。这段数据称为工作集，测试中工作集的大小从 8 MiB 逐步增至 32 MiB。<sup><a href="#ref-10">[10]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>读取吞吐<br>（GB&#x2F;s）</th>
+<th align="right">512 MiB<br>顺序读</th>
+<th align="right">12 MiB<br>重复读</th>
+<th align="right">20 MiB<br>重复读</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>设备内存<br>Mode 0</td>
+<td align="right">255.4</td>
+<td align="right">2174</td>
+<td align="right">2136</td>
+</tr>
+<tr>
+<td>托管内存<br>Mode 0</td>
+<td align="right">163.1</td>
+<td align="right">2204</td>
+<td align="right">161</td>
+</tr>
+<tr>
+<td>托管内存<br>Mode 3</td>
+<td align="right">261.6</td>
+<td align="right">2146</td>
+<td align="right">2163</td>
+</tr>
+</tbody></table>
+<p>默认映射下，托管内存顺序读取的带宽约为设备内存的 64%。反复读取 12 MiB 数据时，两者的吞吐却都超过了 2100 GB&#x2F;s，说明此时托管内存也能从缓存中获益。</p>
+<p><a href="/images/llama-cpp/mmap-zero-copy/gb10-working-set.svg"><img src="/images/llama-cpp/mmap-zero-copy/gb10-working-set.svg" alt="GB10 上三种配置在 8 至 32 MiB 工作集下的重复读取吞吐"></a></p>
+<p style="margin:0.5em auto 1.5em;text-align:center;line-height:1.55"><span style="font-weight:600">图 2　GB10 上重复读取吞吐与工作集大小的关系</span><br><small>横轴为反复访问的数据量，纵轴为有效读取吞吐。连线仅用于区分测量组。</small></p>
+
+<p>图 2 中，默认映射下的托管内存与设备内存从 14 MiB 开始拉开差距。工作集由 12 MiB 增至 14 MiB、16 MiB 时，托管内存的读取吞吐从 2204 GB&#x2F;s 依次降至 1143、325 GB&#x2F;s。到了 20 MiB，只剩 161 GB&#x2F;s，已接近顺序读取的水平。同样是 20 MiB，切换到 Mode 3 后仍能达到 2163 GB&#x2F;s。</p>
+<p>曲线反映了不同映射下重复读取的收益。横轴上的转折点不能直接当作物理 L2 容量，纵轴也不代表缓存命中率。</p>
+<h3 id="Qwen3-8B-的推理对照"><a href="#Qwen3-8B-的推理对照" class="headerlink" title="Qwen3-8B 的推理对照"></a>Qwen3-8B 的推理对照</h3><p>为了让同一套映射设置作用于模型权重，笔者通过 <code>LD_PRELOAD</code> 拦截权重注册，将 GGUF 中的权重复制到 <code>cudaMallocManaged</code> 分配的内存，再将指针返回给 llama.cpp。两组托管内存使用相同的程序和包装器，只切换实验模块的设置。</p>
+<p>模型为 Qwen3-8B Q4_K_M，<code>llama-bench</code> 的测试参数为 <code>-p 512 -n 128 -r 3</code>。参考组使用 <code>-lm dio</code> 将权重加载到设备内存。<sup><a href="#ref-10">[10]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>权重存储方式</th>
+<th align="right">Prefill（token&#x2F;s）</th>
+<th align="right">Decode（token&#x2F;s）</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>设备内存，Mode 0</td>
+<td align="right">3752.38</td>
+<td align="right">46.13</td>
+</tr>
+<tr>
+<td>托管内存，Mode 0</td>
+<td align="right">3710.24</td>
+<td align="right">34.39</td>
+</tr>
+<tr>
+<td>托管内存，Mode 3</td>
+<td align="right">3703.42</td>
+<td align="right">46.14</td>
+</tr>
+</tbody></table>
+<p>三组 Prefill 吞吐相近。默认映射下，托管内存每步生成耗时 29.08 ms，比设备内存多 7.40 ms。切换到 Mode 3 后，Decode 从 34.39 恢复到 46.14 token&#x2F;s，与设备内存的 46.13 token&#x2F;s 基本一致。</p>
+<h3 id="一致性访问的代价"><a href="#一致性访问的代价" class="headerlink" title="一致性访问的代价"></a>一致性访问的代价</h3><p>笔者推测，GB10 通过硬件维护 CPU 与 GPU 的双向缓存一致性时，访存请求受到额外约束，限制了托管内存的持续读取带宽，也缩小了能从 L2 复用中获益的工作集范围。Mode 3 同时指定了访问属性和缓存策略，作用范围也超出了权重，因此还无法分离各项开销。</p>
+<p>这组实验验证了映射策略对托管内存性能的影响。前面 Qwen2.5 直接注册文件页后出现的降速，具体原因仍未确定。</p>
+<p>即使权重在推理期间只读，GPU 第一次读取前也必须能看到已经写入的数据，最后一次读取结束后才能复用页面。<code>cudaHostRegisterReadOnly</code> 没有提供选择非一致性访问路径的接口。Mode 3 仅用于这次诊断。<sup><a href="#ref-10">[10]</a></sup></p>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><p>在《推理流程总览》中，笔者将选择计算设备和权重缓冲区归为推理引擎的放置问题。即使计算设备已经选定，权重的放置仍有三点值得考虑。</p>
+<ol>
+<li><strong>权重布局必须满足算子的读取要求。</strong> 前例中，权重 A 末尾需要补零的 72 字节已经属于权重 B。私有映射让 A 读到零、B 读到原值，无须复制整个张量。</li>
+<li><strong>共享物理内存并不保证相同的访存性能。</strong> 在 GB10 的托管内存实验中，改变映射属性后，持续读取带宽和缓存复用效果都得到改善，Decode 吞吐从 34.39 提高到 46.14 token&#x2F;s。</li>
+<li><strong>缓冲区的选择取决于访问方式。</strong> CPU 逐帧写入、GPU 只读一遍的图像适合共享。模型权重在加载时只需复制一次，生成时却要反复读取。若以持续生成速度为先，笔者在这台 GB10 上会优先使用 <code>cudaMalloc</code>。<sup><a href="#ref-6">[6]</a></sup><sup><a href="#ref-12">[12]</a></sup></li>
+</ol>
+<p>在 Orin 上省去权重副本后，生成速度基本持平。在 GB10 上直接导入文件页，生成速度却下降了约 24%。笔者原本希望两台设备都能默认启用零拷贝，同时保持原有的推理性能。以此衡量，这次适配失败了。</p>
+<h2 id="附录"><a href="#附录" class="headerlink" title="附录"></a>附录</h2><h3 id="统一内存的支持模式"><a href="#统一内存的支持模式" class="headerlink" title="统一内存的支持模式"></a>统一内存的支持模式</h3><p>同样是一段未经注册的文件映射，GPU 能否直接访问，还要看设备对 Unified Memory 的支持。<sup><a href="#ref-5">[5]</a></sup></p>
+<table>
+<thead>
+<tr>
+<th>Unified Memory Paradigm</th>
+<th>典型情形</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Limited unified memory support</td>
+<td>部分 Tegra 系统支持托管分配，GPU 工作期间 CPU 对托管内存的访问受限。</td>
+</tr>
+<tr>
+<td>Full support for explicit managed memory allocations</td>
+<td><code>cudaMallocManaged</code> 的分配享有完整支持，普通 <code>malloc</code> 的指针不能据此直接交给 GPU。</td>
+</tr>
+<tr>
+<td>Full support for all allocations with software coherence</td>
+<td>启用 HMM 的 Linux 系统上，GPU 可以访问普通系统分配，由软件维护一致性。</td>
+</tr>
+<tr>
+<td>Full support for all allocations with hardware coherence</td>
+<td>支持 ATS 的 Grace Hopper 等平台上，GPU 可以使用主机页表，硬件维护一致性。</td>
+</tr>
+</tbody></table>
+<p>笔者在 Orin 上查询 <code>concurrentManagedAccess</code>、<code>pageableMemoryAccess</code> 和 <code>pageableMemoryAccessUsesHostPageTables</code>，三项均为 0。因此，实验分支先用 <code>cudaHostRegisterMapped | cudaHostRegisterReadOnly</code> 注册文件页。GB10 使用主机页表，在不支持只读注册标志时仅传入 <code>cudaHostRegisterMapped</code>，由后端限制写入。<sup><a href="#ref-4">[4]</a></sup></p>
+<h3 id="实验条件"><a href="#实验条件" class="headerlink" title="实验条件"></a>实验条件</h3><ul>
+<li>Mac 使用同一读取内核，缓冲区均在计时前准备完毕。每种方式交错测量 90 次，以命令缓冲区的 GPU 执行时间计算吞吐，取中位数。</li>
+<li>Orin 上将 Qwen3-4B 的 398 份设备权重合并为一个注册区间后，省去了一次 2.32 GiB 的 <code>cudaMalloc</code> 和 398 次上传。文件页全部驻留时，另用 Qwen2.5-1.5B 各测六次，映射后复制与直接导入的加载耗时中位数分别为 829 ms 和 659 ms。其中原有的设备分配耗时 52 ms，直接导入新增的注册耗时 149 ms。</li>
+<li>GB10 使用 Ubuntu 24.04.5、Linux 7.0.0-1025-nvidia、NVIDIA 开源驱动 580.178.04 和 CUDA 13.0。读取校验通过，短序列贪心生成结果一致。实验结束后恢复原驱动。原始模块补丁和微基准源码未完整留存，测量日志见参考资料。<sup><a href="#ref-10">[10]</a></sup></li>
+</ul>
+<h2 id="参考资料"><a href="#参考资料" class="headerlink" title="参考资料"></a>参考资料</h2><p>实验分支基于 llama.cpp v1.0.0，以 <code>GGML_CUDA_ENABLE_WEIGHT_IMPORT=1</code> 启用。自定义 UVM 模块和托管内存包装器仅用于诊断，未包含在分支中。</p>
+<p><span id="ref-1">[1]</span> Apple Metal · <a target="_blank" rel="noopener" href="https://developer.apple.com/documentation/metal/mtldevice/makebuffer%28bytesnocopy%3Alength%3Aoptions%3Adeallocator%3A%29">makeBuffer(bytesNoCopy:)</a>、<a target="_blank" rel="noopener" href="https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus">资源存储模式</a>。llama.cpp v1.0.0 · <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-metal/ggml-metal-device.m#L2252">Metal 文件映射</a>。</p>
+<p><span id="ref-2">[2]</span> llama.cpp v1.0.0 · <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L6172">CUDA 后端能力</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L1817">权重复制</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L1223">尾部空间计算</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L973">补零</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-mmap.cpp#L423">Direct I&#x2F;O</a>。</p>
+<p><span id="ref-3">[3]</span> llama.cpp · <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/pull/22120">PR #22120</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/ggml/issues/1495">ggml Issue #1495</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/discussions/34415">Orin 与 GB10 对照实验 #34415</a>。</p>
+<p><span id="ref-4">[4]</span> <a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/tree/orin-cuda-weight-import">权重导入实验分支</a> · <a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/ggml/src/ggml-cuda/ggml-cuda.cu#L6240">设备能力判断</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/ggml/src/ggml-cuda/ggml-cuda.cu#L6287">布局要求</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/src/llama-model-loader.cpp#L1663">区间合并</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/src/llama-mmap.cpp#L937">私有视图</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/ggml/src/ggml-cuda/ggml-cuda.cu#L6368">CUDA 导入</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/src/llama-model.cpp#L2055">绑定顺序</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/ggml/src/ggml-cuda/ggml-cuda.cu#L224">设备分配</a>、<a target="_blank" rel="noopener" href="https://github.com/birdmanwings/llama.cpp/blob/ef4e3bea37c25a2db86a76994c9e02d0e57cf34f/src/llama-model-loader.cpp#L1947">跳过上传</a>。</p>
+<p><span id="ref-5">[5]</span> NVIDIA CUDA · <a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__UNIFIED.html">cudaPointerGetAttributes</a>、<a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html#unified-memory-paradigms">Unified Memory Paradigms</a>、<a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html#unified-memory-paradigm-code-example">设备能力查询示例</a>。</p>
+<p><span id="ref-6">[6]</span> CUDA for Tegra · <a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html#memory-types-table">内存类型与缓存行为</a>、<a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html#i-o-coherency">I&#x2F;O Coherency</a>、<a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html#sysmem-full-coherency">Sysmem Full Coherency</a>、<a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html#memory-selection">Memory Selection</a>。</p>
+<p><span id="ref-7">[7]</span> NVIDIA PTX ISA · <a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#cache-operators">Cache Operators</a>。</p>
+<p><span id="ref-8">[8]</span> llama.cpp v1.0.0 · <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/mmvq.cu#L9-L32">预取适用类型</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/mmvq.cu#L746-L765">MMVQ 预取循环</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/common.cuh#L135-L141">PTX 指令</a>、<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/mmvq.cu#L554-L574">warp 数选择</a>。上游测试见 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/pull/26705">PR #26705</a> 和 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/pull/26843">PR #26843</a>。</p>
+<p><span id="ref-9">[9]</span> NVIDIA DGX Spark Porting Guide · <a target="_blank" rel="noopener" href="https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/porting/cuda.html">CUDA 设备内存的一致性限制</a>。</p>
+<p><span id="ref-10">[10]</span> NVIDIA 开发者论坛 · <a target="_blank" rel="noopener" href="https://forums.developer.nvidia.com/t/gb10-read-only-model-weights-uvm-mapping-experiment-and-supported-optimization-options/391957/1">GB10 只读权重实验</a>、<a target="_blank" rel="noopener" href="https://forums.developer.nvidia.com/t/gb10-read-only-model-weights-uvm-mapping-experiment-and-supported-optimization-options/391957/2">社区分析</a>、<a target="_blank" rel="noopener" href="https://forums.developer.nvidia.com/t/gb10-read-only-model-weights-uvm-mapping-experiment-and-supported-optimization-options/391957/3">后续讨论</a>、<a target="_blank" rel="noopener" href="https://forums.developer.nvidia.com/secure-uploads/nvidia/original/4X/6/6/b/66b020e09fa814a17a8b0ff0868eeef2aa773a2a.log">原始测量日志</a>。</p>
+<p><span id="ref-11">[11]</span> NVIDIA Open GPU Kernel Modules 580.178.04 · <a target="_blank" rel="noopener" href="https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.178.04/kernel-open/nvidia-uvm/uvm_va_block.c#L130">缓存策略</a>、<a target="_blank" rel="noopener" href="https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.178.04/kernel-open/nvidia-uvm/uvm_va_block.c#L3187">访问路径</a>、<a target="_blank" rel="noopener" href="https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.178.04/kernel-open/nvidia-uvm/uvm_hopper_mmu.c#L183">GPU 页表项编码</a>。</p>
+<p><span id="ref-12">[12]</span> Jetson Inference · <a target="_blank" rel="noopener" href="https://github.com/dusty-nv/jetson-inference/blob/master/docs/aux-image.md">CPU 与 GPU 共享图像缓冲区</a>。</p>
+
+  </div>
+</article>
+
+
+    <div class="blog-post-comments">
+        <div id="utterances_thread">
+            <noscript>Please enable JavaScript to view the comments.</noscript>
+        </div>
+    </div>
+
+
+        
+          <div id="footer-post-container">
+  <div id="footer-post">
+
+    <div id="nav-footer" style="display: none">
+      <ul>
+        
+          <li><a href="/">Home</a></li>
+        
+          <li><a href="/archives/">Writing</a></li>
+        
+          <li><a href="/categories/">Category</a></li>
+        
+          <li><a href="/about/">About</a></li>
+        
+          <li><a href="/search/">Search</a></li>
+        
+      </ul>
+    </div>
+
+    
+    
+      <div id="toc-footer" style="display: none">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E4%B8%8E%E6%9D%83%E9%87%8D%E5%8A%A0%E8%BD%BD"><span class="toc-number">1.</span> <span class="toc-text">统一内存与权重加载</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%87%8F%E5%8C%96%E6%9D%83%E9%87%8D%E7%9A%84%E5%86%85%E5%AD%98%E5%B8%83%E5%B1%80"><span class="toc-number">2.</span> <span class="toc-text">量化权重的内存布局</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%9B%B8%E9%82%BB%E6%9D%83%E9%87%8D%E7%9A%84-72-%E5%AD%97%E8%8A%82"><span class="toc-number">2.1.</span> <span class="toc-text">相邻权重的 72 字节</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%8C%E4%B8%80%E6%AE%B5%E6%96%87%E4%BB%B6%E7%9A%84%E4%B8%A4%E4%B8%AA%E8%A7%86%E5%9B%BE"><span class="toc-number">2.2.</span> <span class="toc-text">同一段文件的两个视图</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9B%B6%E6%8B%B7%E8%B4%9D%E7%9A%84%E5%AE%9E%E7%8E%B0%E4%B8%8E%E9%AA%8C%E8%AF%81"><span class="toc-number">3.</span> <span class="toc-text">零拷贝的实现与验证</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8A%A0%E8%BD%BD%E5%99%A8%E4%B8%8E%E5%90%8E%E7%AB%AF%E7%9A%84%E5%88%86%E5%B7%A5"><span class="toc-number">3.1.</span> <span class="toc-text">加载器与后端的分工</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E%E4%B8%80%E4%BB%BD%E6%9F%A5%E8%AF%A2%E6%9D%83%E9%87%8D%E5%88%B0%E6%95%B4%E6%A8%A1%E5%9E%8B"><span class="toc-number">3.2.</span> <span class="toc-text">从一份查询权重到整模型</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8A%A0%E8%BD%BD%E4%B8%8E%E7%94%9F%E6%88%90%E8%80%97%E6%97%B6"><span class="toc-number">3.3.</span> <span class="toc-text">加载与生成耗时</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#DGX-Spark-%E4%B8%8A%E7%9A%84%E6%80%A7%E8%83%BD%E5%9B%9E%E9%80%80"><span class="toc-number">4.</span> <span class="toc-text">DGX Spark 上的性能回退</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E7%9A%84%E8%AE%BF%E9%97%AE%E6%9C%BA%E5%88%B6"><span class="toc-number">5.</span> <span class="toc-text">统一内存的访问机制</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#CUDA-%E7%9A%84%E6%8C%87%E9%92%88%E7%B1%BB%E5%9E%8B"><span class="toc-number">5.1.</span> <span class="toc-text">CUDA 的指针类型</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8D%95%E5%90%91%E4%B8%8E%E5%8F%8C%E5%90%91%E7%BC%93%E5%AD%98%E4%B8%80%E8%87%B4%E6%80%A7"><span class="toc-number">5.2.</span> <span class="toc-text">单向与双向缓存一致性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Orin-%E4%B8%8A%E7%BB%95%E8%BF%87-L2-%E7%9A%84%E6%84%8F%E5%A4%96%E6%94%B6%E7%9B%8A"><span class="toc-number">5.3.</span> <span class="toc-text">Orin 上绕过 L2 的意外收益</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#GB10-%E7%9A%84%E6%9D%83%E9%87%8D%E9%A2%84%E5%8F%96"><span class="toc-number">5.4.</span> <span class="toc-text">GB10 的权重预取</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#GB10-%E4%B8%8A%E7%9A%84-UVM-%E9%A9%B1%E5%8A%A8%E5%AE%9E%E9%AA%8C"><span class="toc-number">6.</span> <span class="toc-text">GB10 上的 UVM 驱动实验</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8F%AF%E7%BC%93%E5%AD%98%E4%B8%8E%E4%B8%80%E8%87%B4%E6%80%A7"><span class="toc-number">6.1.</span> <span class="toc-text">可缓存与一致性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%94%B9%E5%8F%98%E6%89%98%E7%AE%A1%E5%86%85%E5%AD%98%E7%9A%84%E6%98%A0%E5%B0%84%E5%B1%9E%E6%80%A7"><span class="toc-number">6.2.</span> <span class="toc-text">改变托管内存的映射属性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%86%85%E5%AD%98%E5%B8%A6%E5%AE%BD%E4%B8%8E-L2-%E7%BC%93%E5%AD%98%E6%B5%8B%E8%AF%95"><span class="toc-number">6.3.</span> <span class="toc-text">内存带宽与 L2 缓存测试</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Qwen3-8B-%E7%9A%84%E6%8E%A8%E7%90%86%E5%AF%B9%E7%85%A7"><span class="toc-number">6.4.</span> <span class="toc-text">Qwen3-8B 的推理对照</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%80%E8%87%B4%E6%80%A7%E8%AE%BF%E9%97%AE%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">6.5.</span> <span class="toc-text">一致性访问的代价</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">7.</span> <span class="toc-text">总结</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%99%84%E5%BD%95"><span class="toc-number">8.</span> <span class="toc-text">附录</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%BB%9F%E4%B8%80%E5%86%85%E5%AD%98%E7%9A%84%E6%94%AF%E6%8C%81%E6%A8%A1%E5%BC%8F"><span class="toc-number">8.1.</span> <span class="toc-text">统一内存的支持模式</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E6%9D%A1%E4%BB%B6"><span class="toc-number">8.2.</span> <span class="toc-text">实验条件</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8F%82%E8%80%83%E8%B5%84%E6%96%99"><span class="toc-number">9.</span> <span class="toc-text">参考资料</span></a></li></ol>
+      </div>
+    
+
+    <div id="share-footer" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-mmap-zero-copy/"><i class="fab fa-facebook fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-mmap-zero-copy/&text=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-twitter fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-linkedin fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-mmap-zero-copy/&is_video=false&description=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-pinterest fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=记一次失败的适配｜从 mmap 零拷贝看统一内存架构&body=Check out this article: http://example.com/llama-cpp-mmap-zero-copy/"><i class="fa-solid fa-envelope fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-get-pocket fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-reddit fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-stumbleupon fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-mmap-zero-copy/&title=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-digg fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-mmap-zero-copy/&name=记一次失败的适配｜从 mmap 零拷贝看统一内存架构&description="><i class="fab fa-tumblr fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-mmap-zero-copy/&t=记一次失败的适配｜从 mmap 零拷贝看统一内存架构"><i class="fab fa-hacker-news fa-lg" aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+
+    <div id="actions-footer">
+        <a id="menu" class="icon" href="#" onclick="$('#nav-footer').toggle();return false;"><i class="fa-solid fa-bars fa-lg" aria-hidden="true"></i> Menu</a>
+        
+          <a id="toc" class="icon" href="#" onclick="$('#toc-footer').toggle();return false;"><i class="fa-solid fa-list fa-lg" aria-hidden="true"></i> TOC</a>
+        
+        <a id="share" class="icon" href="#" onclick="$('#share-footer').toggle();return false;"><i class="fa-solid fa-share-alt fa-lg" aria-hidden="true"></i> Share</a>
+        <a id="top" style="display:none" class="icon" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up fa-lg" aria-hidden="true"></i> Top</a>
+    </div>
+
+  </div>
+</div>
+
+        
+        <footer id="footer">
+  <div class="footer-left">
+    Copyright &copy;
+    
+    
+    2018-2026
+    <a target="_blank" rel="noopener" href="https://bdwms.site">bdwms<a>
+  </div>
+  <div class="footer-right">
+    <nav>
+      <ul>
+          <li><a target="_blank" rel="noopener" href="https://beian.miit.gov.cn/">皖ICP备18025933号-3</a></li>
+      </ul>
+    </nav>
+  </div>
+</footer>
+
+    </div>
+    <!-- styles -->
+
+
+ 
+  <link
+    rel="preload"
+    href="/lib/font-awesome/css/all.min.css"
+    as="style"
+    onload="this.onload=null;this.rel='stylesheet'"
+  />
+  <noscript
+    ><link
+      rel="stylesheet"
+      href="/lib/font-awesome/css/all.min.css"
+  /></noscript>
+
+
+    <!-- jquery -->
+
+  
+<script src="/lib/jquery/jquery.min.js"></script>
+
+
+
+
+
+<!-- clipboard -->
+
+  
+    
+<script src="/lib/clipboard/clipboard.min.js"></script>
+
+  
+  <script type="text/javascript">
+  $(function() {
+    // copy-btn HTML
+    var btn = "<span class=\"btn-copy tooltipped tooltipped-sw\" aria-label=\"Copy to clipboard!\">";
+    btn += '<i class="fa-regular fa-clone"></i>';
+    btn += '</span>';
+    // mount it!
+    $(".highlight table").before(btn);
+    var clip = new ClipboardJS('.btn-copy', {
+      text: function(trigger) {
+        return Array.from(trigger.nextElementSibling.querySelectorAll('.code')).reduce((str,it)=>str+it.innerText+'\n','')
+      }
+    });
+    clip.on('success', function(e) {
+      e.trigger.setAttribute('aria-label', "Copied!");
+      e.clearSelection();
+    })
+  })
+  </script>
+
+
+<script src="/js/main.js"></script>
+
+<!-- search -->
+
+<!-- Baidu Analytics -->
+
+<!-- Cloudflare Analytics -->
+
+<!-- Disqus Comments -->
+
+<!-- utterances Comments -->
+
+    <script type="text/javascript">
+      var utterances_repo = 'birdmanwings/birdmanwings.github.io';
+      var utterances_issue_term = 'pathname';
+      var utterances_label = 'Comment';
+      var utterances_theme = 'github-dark';
+
+      (function(){
+          var script = document.createElement('script');
+
+          script.src = 'https://utteranc.es/client.js';
+          script.setAttribute('repo', utterances_repo);
+          script.setAttribute('issue-term', 'pathname');
+          script.setAttribute('label', utterances_label);
+          script.setAttribute('theme', utterances_theme);
+          script.setAttribute('crossorigin', 'anonymous');
+          script.async = true;
+          (document.getElementById('utterances_thread')).appendChild(script);
+      }());
+  </script>
+
+</body>
+</html>
