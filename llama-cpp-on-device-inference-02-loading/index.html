@@ -6,18 +6,18 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="HandheldFriendly" content="True">
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5" />
-    <meta name="description" content="GGUF 文件里的权重，怎样成为推理后端可以使用的张量？  模型加载的基本设计模型架构规定各层需要哪些权重，模型文件保存权重的数值。加载模型时，引擎需要将二者按名称对应起来，并为每份权重选择计算设备能够访问的存储空间。 以自注意力层的查询投影 Q &#x3D; XW_Q 为例，每轮前向计算的输入 X 随 token 而变，查询权重 W_Q 则可以在模型加载时准备好，供各轮计算复用。 下文基于 llama.">
+    <meta name="description" content="如何在不同的硬件与内存架构下，高效地完成模型权重的加载与放置？  模型加载的基本设计独立 GPU 通常配有专用显存，加载器一般先将权重读入主机内存，再上传至显存。集成 GPU 与 CPU 共享系统内存，若计算后端能直接访问存放权重的内存页，就可以省去这次复制，减少加载时的内存开销。 即使权重最终都放在显存中，数据到达显存的路径也有多种。加载器可以通过 mmap 将文件映射到进程的虚拟地址空间，按">
 <meta property="og:type" content="article">
 <meta property="og:title" content="端侧大模型推理引擎剖析（二）｜从 GGUF 到内存">
 <meta property="og:url" content="http://example.com/llama-cpp-on-device-inference-02-loading/index.html">
 <meta property="og:site_name" content="BDWMS">
-<meta property="og:description" content="GGUF 文件里的权重，怎样成为推理后端可以使用的张量？  模型加载的基本设计模型架构规定各层需要哪些权重，模型文件保存权重的数值。加载模型时，引擎需要将二者按名称对应起来，并为每份权重选择计算设备能够访问的存储空间。 以自注意力层的查询投影 Q &#x3D; XW_Q 为例，每轮前向计算的输入 X 随 token 而变，查询权重 W_Q 则可以在模型加载时准备好，供各轮计算复用。 下文基于 llama.">
+<meta property="og:description" content="如何在不同的硬件与内存架构下，高效地完成模型权重的加载与放置？  模型加载的基本设计独立 GPU 通常配有专用显存，加载器一般先将权重读入主机内存，再上传至显存。集成 GPU 与 CPU 共享系统内存，若计算后端能直接访问存放权重的内存页，就可以省去这次复制，减少加载时的内存开销。 即使权重最终都放在显存中，数据到达显存的路径也有多种。加载器可以通过 mmap 将文件映射到进程的虚拟地址空间，按">
 <meta property="og:locale" content="en_US">
 <meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-b1a2b61703.svg">
 <meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-4e94f4a31c.svg">
 <meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-20bc554c2c.svg">
 <meta property="article:published_time" content="2026-12-20T12:25:29.000Z">
-<meta property="article:modified_time" content="2026-12-20T12:26:05.179Z">
+<meta property="article:modified_time" content="2026-12-21T01:29:01.815Z">
 <meta property="article:author" content="bdwms">
 <meta property="article:tag" content="模型加载">
 <meta property="article:tag" content="GGUF">
@@ -179,11 +179,18 @@
 
   <div class="content e-content" itemprop="articleBody">
     <blockquote>
-<p>GGUF 文件里的权重，怎样成为推理后端可以使用的张量？</p>
+<p>如何在不同的硬件与内存架构下，高效地完成模型权重的加载与放置？</p>
 </blockquote>
-<h2 id="模型加载的基本设计"><a href="#模型加载的基本设计" class="headerlink" title="模型加载的基本设计"></a>模型加载的基本设计</h2><p>模型架构规定各层需要哪些权重，模型文件保存权重的数值。加载模型时，引擎需要将二者按名称对应起来，并为每份权重选择计算设备能够访问的存储空间。</p>
-<p>以自注意力层的查询投影 <code>Q = XW_Q</code> 为例，每轮前向计算的输入 <code>X</code> 随 token 而变，查询权重 <code>W_Q</code> 则可以在模型加载时准备好，供各轮计算复用。</p>
-<p>下文基于 llama.cpp v1.0.0。笔者选取 Qwen3-4B 第 0 层的 <code>W_Q</code>，考察文件中的 <code>blk.0.attn_q.weight</code> 如何成为模型中的 <code>model.layers[0].wq</code>。</p>
+<h2 id="模型加载的基本设计"><a href="#模型加载的基本设计" class="headerlink" title="模型加载的基本设计"></a>模型加载的基本设计</h2><p>独立 GPU 通常配有专用显存，加载器一般先将权重读入主机内存，再上传至显存。集成 GPU 与 CPU 共享系统内存，若计算后端能直接访问存放权重的内存页，就可以省去这次复制，减少加载时的内存开销。</p>
+<p>即使权重最终都放在显存中，数据到达显存的路径也有多种。加载器可以通过 <code>mmap</code> 将文件映射到进程的虚拟地址空间，按需访问权重，也可以在文件系统支持时使用 Direct I&#x2F;O 绕过页缓存。若后端支持异步传输，加载器还可以在上传一块权重数据的同时，读取下一块。</p>
+<p>硬件平台改变了权重的存放位置和传输方式，模型对权重的运算要求却保持不变。如何让同一份模型定义适用于不同的硬件，避免为每种模型重复实现上述加载路径？</p>
+<p>在 llama.cpp 中，模型声明所需的权重及其用途，后端提供设备的计算、存储与传输能力。加载器将二者联系起来，解决三个问题。</p>
+<ul>
+<li><strong>权重描述</strong>　模型需要哪些权重？如何确定它们的形状、数据类型及在文件中的位置？</li>
+<li><strong>权重放置</strong>　哪些设备支持相应的运算？权重应当放在哪种缓冲区中？</li>
+<li><strong>数据加载</strong>　能否将文件映射直接用作权重缓冲区？若需复制，如何将数据传入目标缓冲区？</li>
+</ul>
+<p>下文基于 llama.cpp v1.0.0。笔者以 Qwen3-4B 第 0 层的查询投影权重 <code>W_Q</code> 为例，考察 GGUF 中的 <code>blk.0.attn_q.weight</code> 如何成为模型中的 <code>model.layers[0].wq</code>。</p>
 <h3 id="GGUF-文件的组织结构"><a href="#GGUF-文件的组织结构" class="headerlink" title="GGUF 文件的组织结构"></a>GGUF 文件的组织结构</h3><p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/include/gguf.h#L1">GGUF</a> 是 ggml 用于保存模型的二进制文件格式。文件先记录模型和各个张量的描述信息，再存放权重数据。本文所用的 <code>Qwen3-4B-Q4_K_M.gguf</code> 按以下顺序组织。</p>
 <table>
 <thead>
@@ -222,7 +229,6 @@
 <h3 id="张量描述与权重数据"><a href="#张量描述与权重数据" class="headerlink" title="张量描述与权重数据"></a>张量描述与权重数据</h3><p>GGUF 把张量目录放在数据区之前。只读目录，加载器就能知道一份权重的名称、形状、编码方式和文件偏移。此时，即使尚未读入一个权重值，也可以核对模型需要的张量是否齐全、形状是否相符。</p>
 <p>ggml 在内存中也将这两部分分开。<code>ggml_tensor</code> 用 <code>type</code>、<code>ne</code> 和 <code>nb</code> 描述数据类型、各维长度和字节步长。等到存储位置确定后，再由 <code>buffer</code> 指向承载数据的缓冲区，<code>data</code> 指向张量的起始地址。</p>
 <p><img src="/images/diagrams/generated/mermaid-b1a2b61703.svg" alt="diagram"></p>
-<p>这样，同一份 <code>W_Q</code> 在 Mac 和 Jetson 上有相同的形状和编码，计算时却从不同的缓冲区读取数据。</p>
 <h2 id="GGUF-元数据解析与权重定位"><a href="#GGUF-元数据解析与权重定位" class="headerlink" title="GGUF 元数据解析与权重定位"></a>GGUF 元数据解析与权重定位</h2><h3 id="从文件目录到张量描述"><a href="#从文件目录到张量描述" class="headerlink" title="从文件目录到张量描述"></a>从文件目录到张量描述</h3><p><code>llama-simple</code> 调用 <code>llama_model_load_from_file()</code> 时，引擎首先创建加载器 <code>llama_model_loader</code>。<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L569">构造函数</a>中有一处容易忽略的设置。</p>
 <figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">struct</span> <span class="title class_">ggml_context</span> * ctx = <span class="literal">NULL</span>;</span><br><span class="line"><span class="keyword">struct</span> <span class="title class_">gguf_init_params</span> params = &#123;</span><br><span class="line">    <span class="comment">/*.no_alloc = */</span> <span class="literal">true</span>,</span><br><span class="line">    <span class="comment">/*.ctx      = */</span> &amp;ctx,</span><br><span class="line">&#125;;</span><br><span class="line"></span><br><span class="line">metadata_ptr.<span class="built_in">reset</span>(<span class="built_in">gguf_init_from_file</span>(fname.<span class="built_in">c_str</span>(), params));</span><br></pre></td></tr></table></figure>
 
@@ -243,8 +249,7 @@
 <figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">模型需要的形状   2560 × (32 × 128)</span><br><span class="line">文件记录的形状   2560 × 4096</span><br></pre></td></tr></table></figure>
 
 <p>两者相符。现在已经知道应当从文件偏移 332,415,744 处取出 5.625 MiB 的数据。接下来，<code>load_tensors()</code> 要决定这份数据放在哪里。</p>
-<h2 id="权重放置与数据加载"><a href="#权重放置与数据加载" class="headerlink" title="权重放置与数据加载"></a>权重放置与数据加载</h2><p>对 Qwen3 而言，<code>W_Q</code> 始终是查询投影的输入。至于这份权重能否直接使用文件映射，是否需要从主机内存上传到显存，则取决于具体的硬件和后端实现。</p>
-<p>为使同一份模型定义能够用于不同硬件，llama.cpp 将模型对权重的要求与设备提供的能力分开。模型声明需要哪些权重、各自参与什么运算。ggml 后端提供设备及其支持的运算、内存类型和传输方式。加载器据此选择权重缓冲区和加载路径。</p>
+<h2 id="权重放置与数据加载"><a href="#权重放置与数据加载" class="headerlink" title="权重放置与数据加载"></a>权重放置与数据加载</h2><p>对于查询投影 <code>Q = XW_Q</code>，加载器需要向 ggml 后端确认，目标设备能否从候选缓冲区读取 <code>Q4_K</code> 类型的 <code>W_Q</code> 并完成矩阵乘法。</p>
 <h3 id="设备、执行实例与缓冲区"><a href="#设备、执行实例与缓冲区" class="headerlink" title="设备、执行实例与缓冲区"></a>设备、执行实例与缓冲区</h3><p>CUDA 和 Metal 各自实现了 ggml 的后端接口。同一台机器上的多块 NVIDIA GPU 可以共用一套 CUDA 实现，各自的可用显存和支持的运算却可能不同。因此，ggml 通过后端注册对象（<code>reg</code>）<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-backend-reg.cpp#L186">枚举设备</a>，用 <code>device</code> 表示其中一块具体设备，例如 <code>CUDA0</code>。</p>
 <p>设备接口又将执行与存储分开。</p>
 <p><img src="/images/diagrams/generated/mermaid-4e94f4a31c.svg" alt="diagram"></p>
@@ -322,11 +327,10 @@
 </tr>
 </tbody></table>
 <p>此时 <code>wq-&gt;data</code> 仍为空。模型中已经有了查询权重这个成员，5.625 MiB 的数据还留在文件中。</p>
-<h3 id="文件映射与权重缓冲区"><a href="#文件映射与权重缓冲区" class="headerlink" title="文件映射与权重缓冲区"></a>文件映射与权重缓冲区</h3><p>独立 GPU 通常有自己的显存，权重放在显存中就要从主机侧上传。集成 GPU 与 CPU 共享系统内存，但能否共用同一份权重，还要看后端能否将文件映射包装成计算所需的缓冲区。</p>
-<p>加载器在两个阶段分别判断。</p>
+<h3 id="文件映射与权重缓冲区"><a href="#文件映射与权重缓冲区" class="headerlink" title="文件映射与权重缓冲区"></a>文件映射与权重缓冲区</h3><p>加载器分两步判断 <code>W_Q</code> 能否直接绑定到文件映射。</p>
 <ol>
-<li>选择读取方式。<code>mmap</code> 将文件区间映射到进程的虚拟地址空间。在分配各层之前，<code>load_tensors()</code> 已根据所选设备的 <code>mmap_support</code> 决定 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model.cpp#L1701"><code>AUTO</code> 模式</a>下是否使用映射。</li>
-<li>确定映射能否直接使用。遍历 <code>ctx_map</code> <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model.cpp#L2052">创建缓冲区</a>时，若权重已有文件映射、使用设备默认缓冲区类型，且后端支持从主机地址建缓冲区（<code>buffer_from_host_ptr</code>），就可以直接利用映射区间。否则，加载器另行分配存储空间。</li>
+<li>是否启用文件映射？在分配各层之前，<code>load_tensors()</code> 已根据所选设备的 <code>mmap_support</code> 决定 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model.cpp#L1701"><code>AUTO</code> 模式</a>下是否使用映射。</li>
+<li>能否直接使用映射？遍历 <code>ctx_map</code> <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model.cpp#L2052">创建缓冲区</a>时，若权重已有文件映射、使用设备默认缓冲区类型，且后端支持从主机地址建缓冲区（<code>buffer_from_host_ptr</code>），就可以直接利用映射区间。否则，加载器另行分配存储空间。</li>
 </ol>
 <p>下表以 v1.0.0 中单块 GPU 上的 <code>W_Q</code> 为例。独立 GPU 一行依据源码推导。</p>
 <table>
@@ -358,11 +362,11 @@
 
 <p><img src="/images/diagrams/generated/mermaid-20bc554c2c.svg" alt="diagram"></p>
 <p>在 Mac 上，Metal 已将包含这份权重的映射区间包装成<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-metal/ggml-metal-device.m#L2275">共享的 <code>MTLBuffer</code></a>。加载器用 <code>ggml_backend_tensor_alloc()</code> 将 <code>wq</code> 绑定到上面算出的地址，查询投影直接读取这份数据。</p>
-<p>在 Jetson 上，集成 GPU 与 CPU 同样共享系统内存。强制启用 <code>mmap</code> 后，加载器也能取得上述源地址，但 v1.0.0 的 CUDA 后端未实现 <code>buffer_from_host_ptr</code>。加载器仍要调用 <code>ggml_backend_tensor_set()</code>，将 5.625 MiB 的权重从映射地址复制到 <code>wq-&gt;data</code> 指向的设备缓冲区。</p>
+<p>在 Jetson 上，强制启用 <code>mmap</code> 后也能取得映射地址，但 v1.0.0 的 CUDA 后端未实现 <code>buffer_from_host_ptr</code>。加载器仍要调用 <code>ggml_backend_tensor_set()</code>，将 5.625 MiB 的权重从映射地址复制到 <code>wq-&gt;data</code> 指向的设备缓冲区。</p>
 <p>文件页何时进入物理内存还取决于预取和实际访问。Linux 下加载器可提前调入文件页，对满足 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L1183"><code>lazy</code> 条件</a>的张量则跳过预取，保留主机侧映射供按需访问。启用 <code>mlock</code> 时，加载器尝试锁住直接绑定的普通映射权重，跳过延迟读取的张量。</p>
 <h3 id="主机可访问性与文件读取"><a href="#主机可访问性与文件读取" class="headerlink" title="主机可访问性与文件读取"></a>主机可访问性与文件读取</h3><p>Jetson 默认使用普通读取（<code>none</code>）。此时，文件读取接口需要一个主机可写的目标地址。</p>
 <p>如果目标缓冲区支持主机按标准张量布局写入（<code>is_host</code>），加载器便可将权重<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L1836">直接读入</a> <code>tensor-&gt;data</code>。若目标是本例中的 CUDA 设备缓冲区，文件读取接口无法直接写入该设备地址，加载器就需要一块主机中转区。</p>
-<p>在 Linux 上，普通读取通常经过页缓存。选用 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-mmap.cpp#L407">Direct I&#x2F;O</a> 且文件系统支持时，可以绕过页缓存。此时文件偏移、读取长度和接收地址都要满足 I&#x2F;O 对齐要求。</p>
+<p>在 Linux 上，若改用 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-mmap.cpp#L407">Direct I&#x2F;O</a> 绕过页缓存，文件偏移、读取长度和接收地址还需满足文件系统的对齐要求。</p>
 <p>假设 I&#x2F;O 要求按 4096 字节对齐。<code>W_Q</code> 的文件偏移 332,415,744 已满足 GGUF 的 32 字节对齐，却比前一个 4096 字节边界多出 768 字节。加载器可以<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L1847">从 332,414,976 开始读取</a>，上传时跳过开头的 768 字节，只传输属于 <code>W_Q</code> 的数据。</p>
 <p>无论是否经过页缓存，这份 <code>W_Q</code> 都需要从主机中转区上传到 CUDA 设备缓冲区。</p>
 <h3 id="异步上传与中转区复用"><a href="#异步上传与中转区复用" class="headerlink" title="异步上传与中转区复用"></a>异步上传与中转区复用</h3><p>同步上传时，加载器先将整份 <code>W_Q</code> 读入中转区，上传完成后再读下一份权重。中转区至少要能容纳当前张量。为降低内存峰值，关闭 <code>mmap</code> 时加载器会优先处理非主机缓冲区，组内按<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model-loader.cpp#L1765">张量大小降序加载</a>。这样可以在驻留权重尚少时使用最大的中转区，后续再按需缩小。</p>
