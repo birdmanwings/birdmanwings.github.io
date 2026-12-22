@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang=en>
+<head>
+    <!-- so meta -->
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="HandheldFriendly" content="True">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5" />
+    <meta name="description" content="有了统一的算子接口，推理引擎为什么还需要逻辑计算图？  逻辑计算图的设计模型与计算后端的解耦推理引擎需要同时适配不同的模型架构和硬件平台。借助统一的算子接口，模型可以按自身的网络结构组织运算，计算后端则针对各自的硬件实现这些算子。 有些优化需要同时考虑多个运算。例如，将两个运算融合后，能否省去中间结果的写回？这取决于后续是否还有其他运算需要读取这份结果。仅看产生它的那次算子调用，无法作出判断。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图">
+<meta property="og:url" content="http://example.com/llama-cpp-on-device-inference-03-graph/index.html">
+<meta property="og:site_name" content="BDWMS">
+<meta property="og:description" content="有了统一的算子接口，推理引擎为什么还需要逻辑计算图？  逻辑计算图的设计模型与计算后端的解耦推理引擎需要同时适配不同的模型架构和硬件平台。借助统一的算子接口，模型可以按自身的网络结构组织运算，计算后端则针对各自的硬件实现这些算子。 有些优化需要同时考虑多个运算。例如，将两个运算融合后，能否省去中间结果的写回？这取决于后续是否还有其他运算需要读取这份结果。仅看产生它的那次算子调用，无法作出判断。">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-7af0ed80be.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-74ae625e62.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-ce7149ed3a.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-7b30b24d10.svg">
+<meta property="og:image" content="http://example.com/images/llama-cpp/03-graph/03-reuse-v1.svg">
+<meta property="article:published_time" content="2026-12-22T02:12:00.000Z">
+<meta property="article:modified_time" content="2026-12-22T02:12:45.299Z">
+<meta property="article:author" content="bdwms">
+<meta property="article:tag" content="ggml">
+<meta property="article:tag" content="计算图">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="http://example.com/images/diagrams/generated/mermaid-7af0ed80be.svg">
+    
+    
+      
+        
+          <link rel="shortcut icon" href="/images/favicon.ico">
+        
+      
+      
+        
+          <link rel="icon" type="image/png" href="/images/favicon-192x192.png" sizes="192x192">
+        
+      
+      
+        
+          <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon.png">
+        
+      
+    
+    <!-- title -->
+    <title>端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图</title>
+    <!-- async scripts -->
+    <!-- Google Analytics -->
+
+  <script async src="https://www.googletagmanager.com/gtag/js?id=UA-188330730-1"></script>
+  <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      gtag('js', new Date());
+      gtag('config', 'UA-188330730-1');
+  </script>
+
+
+    <!-- Umami Analytics -->
+
+
+    <!-- styles -->
+    
+<link rel="stylesheet" href="/css/style.css">
+
+    <!-- persian styles -->
+    
+    <!-- rss -->
+    
+    
+	<!-- mathjax -->
+	
+<!-- hexo injector head_end start --><link rel="stylesheet" href="/css/diagrams.css"><!-- hexo injector head_end end --><meta name="generator" content="Hexo 5.4.2"></head>
+
+<body class="max-width mx-auto px3 ltr">
+    
+      <div id="header-post">
+  <a id="menu-icon" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="menu-icon-tablet" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="top-icon-tablet" href="#" aria-label="Top" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');" style="display:none;"><i class="fa-solid fa-chevron-up fa-lg"></i></a>
+  <span id="menu">
+    <span id="nav">
+      <ul>
+        <!--
+       --><li><a href="/">Home</a></li><!--
+     --><!--
+       --><li><a href="/archives/">Writing</a></li><!--
+     --><!--
+       --><li><a href="/categories/">Category</a></li><!--
+     --><!--
+       --><li><a href="/about/">About</a></li><!--
+     --><!--
+       --><li><a href="/search/">Search</a></li><!--
+     -->
+      </ul>
+    </span>
+    <br/>
+    <span id="actions">
+      <ul>
+        
+        
+        <li><a class="icon" aria-label="Next post" href="/llama-cpp-on-device-inference-02-loading/"><i class="fa-solid fa-chevron-right" aria-hidden="true" onmouseover="$('#i-next').toggle();" onmouseout="$('#i-next').toggle();"></i></a></li>
+        
+        <li><a class="icon" aria-label="Back to top" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up" aria-hidden="true" onmouseover="$('#i-top').toggle();" onmouseout="$('#i-top').toggle();"></i></a></li>
+        <li><a class="icon" aria-label="Share post" href="#"><i class="fa-solid fa-share-alt" aria-hidden="true" onmouseover="$('#i-share').toggle();" onmouseout="$('#i-share').toggle();" onclick="$('#share').toggle();return false;"></i></a></li>
+      </ul>
+      <span id="i-prev" class="info" style="display:none;">Previous post</span>
+      <span id="i-next" class="info" style="display:none;">Next post</span>
+      <span id="i-top" class="info" style="display:none;">Back to top</span>
+      <span id="i-share" class="info" style="display:none;">Share post</span>
+    </span>
+    <br/>
+    <div id="share" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-on-device-inference-03-graph/"><i class="fab fa-facebook " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-on-device-inference-03-graph/&text=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-twitter " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-linkedin " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-on-device-inference-03-graph/&is_video=false&description=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-pinterest " aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图&body=Check out this article: http://example.com/llama-cpp-on-device-inference-03-graph/"><i class="fa-solid fa-envelope " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-get-pocket " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-reddit " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-stumbleupon " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-digg " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-on-device-inference-03-graph/&name=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图&description="><i class="fab fa-tumblr " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-on-device-inference-03-graph/&t=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-hacker-news " aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+    
+    
+      <div id="toc">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E8%AE%BE%E8%AE%A1"><span class="toc-number">1.</span> <span class="toc-text">逻辑计算图的设计</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%A8%A1%E5%9E%8B%E4%B8%8E%E8%AE%A1%E7%AE%97%E5%90%8E%E7%AB%AF%E7%9A%84%E8%A7%A3%E8%80%A6"><span class="toc-number">1.1.</span> <span class="toc-text">模型与计算后端的解耦</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%9C%89%E5%90%91%E6%97%A0%E7%8E%AF%E5%9B%BE%E4%B8%8E%E6%95%B0%E6%8D%AE%E4%BE%9D%E8%B5%96"><span class="toc-number">1.2.</span> <span class="toc-text">有向无环图与数据依赖</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E8%A1%A8%E7%A4%BA"><span class="toc-number">2.</span> <span class="toc-text">逻辑计算图的表示</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%BC%A0%E9%87%8F%E4%B8%8E%E8%AE%A1%E7%AE%97%E8%8A%82%E7%82%B9"><span class="toc-number">2.1.</span> <span class="toc-text">张量与计算节点</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E6%95%B0%E6%8D%AE%E7%BB%93%E6%9E%84"><span class="toc-number">2.2.</span> <span class="toc-text">计算图的数据结构</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E6%9E%84%E5%BB%BA"><span class="toc-number">3.</span> <span class="toc-text">逻辑计算图的构建</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%9E%84%E5%9B%BE%E6%97%B6%E6%9C%BA%E4%B8%8E%E5%AF%B9%E8%B1%A1%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">3.1.</span> <span class="toc-text">构图时机与对象生命周期</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E%E6%A8%A1%E5%9E%8B%E5%AE%9A%E4%B9%89%E5%88%B0%E5%BC%A0%E9%87%8F%E4%BE%9D%E8%B5%96"><span class="toc-number">3.2.</span> <span class="toc-text">从模型定义到张量依赖</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BE%9D%E8%B5%96%E9%81%8D%E5%8E%86%E4%B8%8E%E6%8B%93%E6%89%91%E6%8E%92%E5%BA%8F"><span class="toc-number">3.3.</span> <span class="toc-text">依赖遍历与拓扑排序</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%8F%90%E5%89%8D%E5%85%A5%E5%9B%BE%E7%9A%84%E4%BD%9C%E7%94%A8"><span class="toc-number">3.4.</span> <span class="toc-text">提前入图的作用</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%A4%8D%E7%94%A8"><span class="toc-number">4.</span> <span class="toc-text">逻辑计算图的复用</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E5%A4%8D%E7%94%A8%E7%9A%84%E6%84%8F%E4%B9%89"><span class="toc-number">4.1.</span> <span class="toc-text">计算图复用的意义</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%A4%8D%E7%94%A8%E6%9D%A1%E4%BB%B6"><span class="toc-number">4.2.</span> <span class="toc-text">计算图的复用条件</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%8E%E5%88%86%E6%9E%90"><span class="toc-number">5.</span> <span class="toc-text">实验与分析</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%80-%E4%BB%8E%E5%93%AA%E4%B8%80%E6%AD%A5%E5%BC%80%E5%A7%8B%E5%A4%8D%E7%94%A8"><span class="toc-number">5.1.</span> <span class="toc-text">实验一　从哪一步开始复用</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%BA%8C-%E5%A4%8D%E7%94%A8%E5%AF%B9%E5%8D%95%E6%AD%A5%E8%80%97%E6%97%B6%E7%9A%84%E5%BD%B1%E5%93%8D"><span class="toc-number">5.2.</span> <span class="toc-text">实验二　复用对单步耗时的影响</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93%E4%B8%8E%E9%97%AE%E9%A2%98"><span class="toc-number">6.</span> <span class="toc-text">总结与问题</span></a></li></ol>
+      </div>
+    
+  </span>
+</div>
+
+    
+    <div class="content index py4 ">
+        
+        <article class="post h-entry" itemscope itemtype="http://schema.org/BlogPosting">
+  <header>
+    
+    <h1 class="posttitle p-name" itemprop="name headline">
+        端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图
+    </h1>
+
+
+
+    <div class="meta">
+      <span class="author p-author h-card" itemprop="author" itemscope itemtype="http://schema.org/Person">
+        <span class="p-name" itemprop="name">bdwms</span>
+      </span>
+      
+    <div class="postdate">
+      
+        <time datetime="2026-12-22T02:12:00.000Z" class="dt-published" itemprop="datePublished">2026-12-22</time>
+        
+      
+    </div>
+
+
+      
+    <div class="article-category">
+        <i class="fa-solid fa-archive"></i>
+        <a class="category-link" href="/categories/llama-cpp/">llama.cpp</a>
+    </div>
+
+
+      
+    <div class="article-tag">
+        <i class="fa-solid fa-tag"></i>
+        <a class="p-category" href="/tags/ggml/" rel="tag">ggml</a>, <a class="p-category" href="/tags/%E8%AE%A1%E7%AE%97%E5%9B%BE/" rel="tag">计算图</a>
+    </div>
+
+
+    </div>
+  </header>
+  
+
+  <div class="content e-content" itemprop="articleBody">
+    <blockquote>
+<p>有了统一的算子接口，推理引擎为什么还需要逻辑计算图？</p>
+</blockquote>
+<h2 id="逻辑计算图的设计"><a href="#逻辑计算图的设计" class="headerlink" title="逻辑计算图的设计"></a>逻辑计算图的设计</h2><h3 id="模型与计算后端的解耦"><a href="#模型与计算后端的解耦" class="headerlink" title="模型与计算后端的解耦"></a>模型与计算后端的解耦</h3><p>推理引擎需要同时适配不同的模型架构和硬件平台。借助统一的算子接口，模型可以按自身的网络结构组织运算，计算后端则针对各自的硬件实现这些算子。</p>
+<p>有些优化需要同时考虑多个运算。例如，将两个运算融合后，能否省去中间结果的写回？这取决于后续是否还有其他运算需要读取这份结果。仅看产生它的那次算子调用，无法作出判断。</p>
+<p>llama.cpp 在模型与计算后端之间引入了逻辑计算图（<code>ggml_cgraph</code>）。模型用图描述一次前向计算所需的运算、张量形状及数据依赖。调度器据此划分各后端负责的子图，后端再结合硬件特性安排执行。</p>
+<p><img src="/images/diagrams/generated/mermaid-7af0ed80be.svg" alt="diagram"></p>
+<p>这样，不同模型可以共用同一套图分析和调度逻辑。接入新的计算后端时，也无须为每种模型重新实现前向流程。</p>
+<h3 id="有向无环图与数据依赖"><a href="#有向无环图与数据依赖" class="headerlink" title="有向无环图与数据依赖"></a>有向无环图与数据依赖</h3><p><a target="_blank" rel="noopener" href="https://bdwms.site/llama-cpp-on-device-inference-02-loading/">第二篇</a>中，笔者沿着 GGUF 文件中的查询权重 <code>W_Q</code>，分析了它如何成为 <code>model.layers[0].wq</code>。下文的源码分析基于 llama.cpp v1.0.0，继续以 Qwen3-4B 的第 0 层为例，考察这份权重如何参与一次前向计算。</p>
+<p>将张量视为节点，从运算的每个输入向输出连一条有向边，便能表示张量之间的数据依赖。一次前向计算中，沿这些边无法回到起点，因而得到一张有向无环图（DAG）。</p>
+<p><img src="/images/diagrams/generated/mermaid-74ae625e62.svg" alt="diagram"></p>
+<p>归一化结果 <code>r</code> 经缩放得到 <code>h</code>，再与 <code>W_Q</code> 做矩阵乘法得到 Q。沿这条路径，前一个运算的结果是后一个运算的输入。Q、K、V 三个投影则共享 <code>h</code>，彼此之间没有数据依赖。图中省略了 K、V 各自的权重。</p>
+<h2 id="逻辑计算图的表示"><a href="#逻辑计算图的表示" class="headerlink" title="逻辑计算图的表示"></a>逻辑计算图的表示</h2><h3 id="张量与计算节点"><a href="#张量与计算节点" class="headerlink" title="张量与计算节点"></a>张量与计算节点</h3><p>第二篇用 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/include/ggml.h#L513-L538"><code>ggml_tensor</code></a> 描述权重的数据类型、形状和存储位置。对于 Q 这样的中间结果，同一个结构体还记录了它是如何产生的。</p>
+<table>
+<thead>
+<tr>
+<th>Q 的成员</th>
+<th>本例中的取值</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>op</code></td>
+<td><code>GGML_OP_MUL_MAT</code></td>
+<td>矩阵乘法</td>
+</tr>
+<tr>
+<td><code>src[0]</code></td>
+<td>指向 <code>W_Q</code></td>
+<td>模型权重</td>
+</tr>
+<tr>
+<td><code>src[1]</code></td>
+<td>指向 <code>h</code></td>
+<td>本轮输入</td>
+</tr>
+</tbody></table>
+<p>图中的箭头由 <code>h</code> 指向 Q，沿 <code>Q-&gt;src[1]</code> 却可以从 Q 找回 <code>h</code>。继续沿 <code>h</code> 的输入指针回溯，还能找到缩放前的归一化结果 <code>r</code>。</p>
+<p>每个结果张量都保存自己的直接输入，张量之间的指针便构成了图中的边。模型把一个运算的返回值传给下一个运算时，也就建立了两者之间的依赖。</p>
+<h3 id="计算图的数据结构"><a href="#计算图的数据结构" class="headerlink" title="计算图的数据结构"></a>计算图的数据结构</h3><p>从 Q 出发可以找到 <code>h</code>，却无法沿 Q 的输入指针得知 V 和 K 也在使用 <code>h</code>。要回答开篇的问题，引擎还需要把各条分支组织到同一张图中。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-impl.h#L348-L366"><code>ggml_cgraph</code></a> 中与本例直接相关的成员如下。</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">struct</span> <span class="title class_">ggml_cgraph</span> &#123;</span><br><span class="line">    <span class="comment">// ...</span></span><br><span class="line">    <span class="keyword">struct</span> <span class="title class_">ggml_tensor</span> ** nodes;</span><br><span class="line">    <span class="comment">// ...</span></span><br><span class="line">    <span class="keyword">struct</span> <span class="title class_">ggml_tensor</span> ** leafs;</span><br><span class="line">    <span class="type">int32_t</span> * use_counts;</span><br><span class="line">    <span class="keyword">struct</span> <span class="title class_">ggml_hash_set</span> visited_hash_set;</span><br><span class="line">    <span class="comment">// ...</span></span><br><span class="line">&#125;;</span><br></pre></td></tr></table></figure>
+
+<p><code>W_Q</code> 由模型直接提供，在图中是一个叶子张量，记入 <code>leafs[]</code>。<code>h</code> 和 Q 需要由图中的运算产生，按依赖顺序记入 <code>nodes[]</code>。两个数组存放的都是指向原张量的指针。</p>
+<p>当三个投影都引用 <code>h</code> 时，构图过程需要区分两个问题。</p>
+<ul>
+<li><strong>这个张量是否已经入图？</strong> <code>visited_hash_set</code> 按张量地址查重，避免反复加入同一个节点。</li>
+<li><strong>这个张量被使用了多少次？</strong> <code>use_counts</code> 按哈希表中的槽位记录引用次数。每遇到一条指向 <code>h</code> 的输入指针，都要计数。</li>
+</ul>
+<h2 id="逻辑计算图的构建"><a href="#逻辑计算图的构建" class="headerlink" title="逻辑计算图的构建"></a>逻辑计算图的构建</h2><h3 id="构图时机与对象生命周期"><a href="#构图时机与对象生命周期" class="headerlink" title="构图时机与对象生命周期"></a>构图时机与对象生命周期</h3><p>加载模型时，<code>W_Q</code> 的形状已经确定，投影结果 Q 的列数却取决于本轮同时处理多少个 token。为什么引擎在收到第一批输入之前就能构图？</p>
+<p>创建 <code>llama_context</code> 时，引擎已知一个微批（micro-batch）最多能处理多少个 token。构造函数调用 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L613"><code>sched_reserve()</code></a>，用<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L3035-L3046">模拟微批</a>构图。依据图中各个张量的形状和依赖关系，调度器可以提前为计算预留工作区。</p>
+<p><img src="/images/diagrams/generated/mermaid-ce7149ed3a.svg" alt="diagram"></p>
+<p>图中虚线框表示临时对象。<code>llama_context</code> 通过 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L3073-L3102"><code>graph_params()</code></a> 传入本轮微批和输出要求。模型通过<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L1600-L1605">构图参数中的 <code>res</code> 指针</a>取得空图，向其中添加节点。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-model.cpp#L3521-L3546"><code>build_graph()</code> 返回</a>后，临时构图对象随即销毁。<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.h#L989-L1008"><code>llm_graph_result</code></a> 仍保存着图和中间张量的描述，直到它被重置或销毁。</p>
+<h3 id="从模型定义到张量依赖"><a href="#从模型定义到张量依赖" class="headerlink" title="从模型定义到张量依赖"></a>从模型定义到张量依赖</h3><p>在 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/models/qwen3.cpp#L90-L100">Qwen3 的构图代码</a>中，模型将归一化和缩放后的 <code>h</code> 传给 <code>build_qkv()</code>，依次<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L1918-L1949">构建 Q、K、V 三个投影</a>。</p>
+<p>以 Q 为例，<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml.c#L3360-L3375"><code>ggml_mul_mat()</code></a> 根据 <code>W_Q</code> 和 <code>h</code> 的形状推导出 Q 的形状，创建结果张量，填入前文表中的 <code>op</code> 与 <code>src[]</code>。函数返回时，还没有计算任何一个内积。</p>
+<p>K 和 V 的构建方式相同。三个矩阵乘法节点的 <code>src[1]</code> 都指向 <code>h</code>，它们在 <code>nodes[]</code> 中的顺序却尚未确定。</p>
+<h3 id="依赖遍历与拓扑排序"><a href="#依赖遍历与拓扑排序" class="headerlink" title="依赖遍历与拓扑排序"></a>依赖遍历与拓扑排序</h3><p>在<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L3403-L3408">注意力计算的构图代码</a>中，三条分支按 Q、V、K 的顺序展开。为什么 V 可以排在先创建的 K 之前？</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">ggml_build_forward_expand</span>(gf, q_cur);</span><br><span class="line"><span class="built_in">ggml_build_forward_expand</span>(gf, v_cur);</span><br><span class="line"><span class="built_in">ggml_build_forward_expand</span>(gf, k_cur);</span><br></pre></td></tr></table></figure>
+
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml.c#L7283-L7285"><code>ggml_build_forward_expand()</code></a> 从指定的结果出发，沿 <code>src[]</code> <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml.c#L7182-L7247">深度优先地访问输入</a>。只有在输入都访问完毕后，才把当前运算追加到 <code>nodes[]</code> 末尾。这种后序遍历保证每个运算都排在使用其结果的运算之前，得到的排列就是这张图的一种拓扑序。</p>
+<p>下图仅保留归一化、缩放和三个投影。上半部分画出数据依赖，下半部分给出对应的节点数组。</p>
+<p><img src="/images/diagrams/generated/mermaid-7b30b24d10.svg" alt="diagram"></p>
+<ol>
+<li>展开 Q。沿输入指针先找到 <code>h</code>，再找到 <code>r</code>。递归返回时，依次写入 <code>r</code>、<code>h</code>、Q。</li>
+<li>展开 V。<code>h</code> 已经入图，只需追加 V，同时记下 V 对 <code>h</code> 的引用。</li>
+<li>展开 K。同理，只需追加 K。至此，<code>h</code> 在数组中只出现一次，引用次数为三。</li>
+</ol>
+<p>数组中 V 紧跟在 Q 之后，读取的却是 <code>h</code>。只要三个投影都排在 <code>h</code> 之后，V 就可以排在 K 之前。</p>
+<p>ggml 将拓扑序保存在数组中，后续遍历整张图时就无须从各个输出反复回溯、去重。调度器还可以用<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-backend.cpp#L1727-L1778">起止下标</a>标记一段运算，直接引用这段数组创建<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml.c#L7472-L7488">子图视图</a>。</p>
+<h3 id="提前入图的作用"><a href="#提前入图的作用" class="headerlink" title="提前入图的作用"></a>提前入图的作用</h3><p>既然可以从最终的 logits 回溯，为什么还要提前展开 Q、V、K？</p>
+<p>每次展开只向数组末尾追加尚未入图的节点。连续展开三个分支，可以减少其他运算穿插其间造成的额外切分。把 K 放在最后，还为旋转位置编码与后续写入 K 缓存的融合创造了条件。</p>
+<p>另一个原因与写入顺序有关。注意力计算从 KV 缓存的视图读取 K 和 V。沿视图的输入指针回溯，未必能找到刚刚写入这块存储的运算。因此，构图时会在读缓存之前<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L3420-L3430">单独展开两次写入</a>。</p>
+<p>最后，<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L4434-L4444"><code>build_logits()</code></a> 从输出端补齐其余依赖。<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L3040-L3046"><code>model.build_graph()</code></a> 返回的 <code>ggml_cgraph *</code> 就指向这张逻辑图。</p>
+<h2 id="逻辑计算图的复用"><a href="#逻辑计算图的复用" class="headerlink" title="逻辑计算图的复用"></a>逻辑计算图的复用</h2><h3 id="计算图复用的意义"><a href="#计算图复用的意义" class="headerlink" title="计算图复用的意义"></a>计算图复用的意义</h3><p>处理提示词时，一个微批中的多个 token 可以分摊一次构图的开销。进入单序列逐步生成阶段，Q 从多列缩减为一列，图中每一层仍需要一个查询投影节点。若每步都重新构图，这笔开销就由单个 token 承担。</p>
+<p>复用上一张图后，CPU 省去了创建节点和遍历依赖的工作，调度器也能沿用已有的<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-backend.cpp#L2447-L2463">图切分与张量分配方案</a>。本轮的 Q、K、V 仍需重新计算。</p>
+<p>在后端，稳定的子图有利于降低提交开销。例如，CUDA 后端可以将一系列内核调用捕获为 CUDA Graph，后续通过<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L5389-L5393">重放</a>省去逐个提交内核的工作。能否重放由<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L5432-L5465">后端单独判断</a>。</p>
+<h3 id="计算图的复用条件"><a href="#计算图的复用条件" class="headerlink" title="计算图的复用条件"></a>计算图的复用条件</h3><p>以词嵌入为例，每步从表中取出一行。构图时只需确定结果的形状，执行前再由 token ID 指定取哪一行。输入的值变了，图的结构可以保持不变。</p>
+<p>处理下一个微批时，<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L1824-L1880"><code>process_ubatch()</code></a> 通过 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L1497-L1521"><code>can_reuse()</code></a> 检查构图参数和各个输入张量。条件兼容时，直接调用 <code>set_inputs()</code> 填入新值，随后执行计算。</p>
+<p>随着 KV 缓存增长，注意力计算需要读取更长的历史序列。llama.cpp 将参与计算的长度<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-kv-cache.cpp#L1312-L1325">分段向上取整</a>，使同一段内的掩码宽度保持不变。跨过分界点后，若<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-graph.cpp#L51-L66">掩码宽度</a>发生变化，就需要重新构图。</p>
+<h2 id="实验与分析"><a href="#实验与分析" class="headerlink" title="实验与分析"></a>实验与分析</h2><p>使用 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/tree/v1.0.0">llama.cpp v1.0.0</a> 的 Release 版 <code>llama-simple</code>，模型为 Qwen3-4B Q4_K_M，提示词 <code>Hello my name is</code> 共 4 个 token，设置 <code>-ngl 99</code>，采用贪心采样。</p>
+<h3 id="实验一-从哪一步开始复用"><a href="#实验一-从哪一步开始复用" class="headerlink" title="实验一　从哪一步开始复用"></a>实验一　从哪一步开始复用</h3><p>允许逻辑图复用，改变生成长度 <code>-n</code>。Mac 与 Jetson 上的 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L5125-L5129"><code>graphs reused</code></a> 计数相同。</p>
+<table>
+<thead>
+<tr>
+<th align="right">生成 token 数</th>
+<th align="right">单 token 前向次数</th>
+<th align="right">复用次数</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="right">2</td>
+<td align="right">1</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">2</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">32</td>
+<td align="right">31</td>
+<td align="right">30</td>
+</tr>
+</tbody></table>
+<p>在 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/examples/simple/simple.cpp#L184-L216"><code>llama-simple</code> 的生成循环</a>中，处理完提示词就能采样第一个 token。生成第二个时，输入从 4 个 token 变为 1 个，需要重新构图。直到生成第三个 token，才第一次复用这张图。</p>
+<h3 id="实验二-复用对单步耗时的影响"><a href="#实验二-复用对单步耗时的影响" class="headerlink" title="实验二　复用对单步耗时的影响"></a>实验二　复用对单步耗时的影响</h3><p>固定生成 32 个 token。将 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L399-L406"><code>LLAMA_GRAPH_REUSE_DISABLE</code></a> 从 <code>0</code> 改为 <code>1</code>，逻辑图复用次数从 30 降为 0。为区分逻辑图复用与后端重放，笔者在 Jetson Orin Nano Super 上又设置了 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/graph.cuh#L65-L68"><code>GGML_CUDA_DISABLE_GRAPHS=1</code></a>，关闭 CUDA Graph 后重复上述对照。</p>
+<p>各组预热后交错运行，Mac 每组 10 次，Jetson 每组 8 次。每次用 <code>eval time / runs</code> 计算平均单步耗时，表中给出各组中位数，单位为毫秒。</p>
+<table>
+<thead>
+<tr>
+<th>设备</th>
+<th>CUDA Graph</th>
+<th align="right">复用</th>
+<th align="right">重建</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M6（Metal）</td>
+<td>不适用</td>
+<td align="right">19.95</td>
+<td align="right">20.47</td>
+</tr>
+<tr>
+<td>Jetson</td>
+<td>开</td>
+<td align="right">60.11</td>
+<td align="right">64.01</td>
+</tr>
+<tr>
+<td>Jetson</td>
+<td>关</td>
+<td align="right">61.18</td>
+<td align="right">63.80</td>
+</tr>
+</tbody></table>
+<p><img src="/images/llama-cpp/03-graph/03-reuse-v1.svg" alt="各轮禁用与允许逻辑图复用的单步耗时差"></p>
+<p>每个点代表同一轮的单步耗时差，正值表示复用更快。同一设备上，各组生成的文本一致。</p>
+<p>31 次前向中，CPU 省去了 30 次构图与规划，模型各层仍需计算 31 次。复用带来的<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L960-L978">单步耗时</a>降幅在 Mac 上为 2.6%，在开启 CUDA Graph 的 Jetson 上为 6.1%。</p>
+<p>用 Nsight Systems 单独采集，观察捕获完成后的 29 步。关闭 CUDA Graph 时，每步调用 690 次 <code>cudaLaunchKernel</code>。开启后，每步只需<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L3360-L3387">分三段提交</a>，调用 3 次 <code>cudaGraphLaunch</code>。即使 <code>graphs reused</code> 为 0，只要重建后的子图<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml-cuda/ggml-cuda.cu#L3243-L3284">仍然兼容</a>，后端也能重放。</p>
+<p>提交次数减少，内核的计算量并未随之减少。在允许逻辑图复用的前提下，开启 CUDA Graph 后有 4 轮更快、4 轮更慢。在这组短序列上，额外的加速并不稳定。</p>
+<h2 id="总结与问题"><a href="#总结与问题" class="headerlink" title="总结与问题"></a>总结与问题</h2><p>回到开篇的问题。若将缩放与 Q 投影融合，是否可以省去中间结果 <code>h</code> 的写回？</p>
+<p>在缩放与 Q 投影组成的子图中，<code>h</code> 只被引用一次，在整张图中却被引用了三次。若融合后只输出 Q，V 和 K 就失去了输入。ggml 在<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/ggml/src/ggml.c#L7737-L7749">检查能否融合</a>时，会比较中间结果在候选子图内和整张图中的引用次数，判断子图外是否还有运算需要它。</p>
+<p>这正是逻辑计算图的作用。模型用 <code>ggml_tensor</code> 的 <code>op</code> 和 <code>src[]</code> 表达每一步运算。ggml 将各条分支组织成 <code>ggml_cgraph</code>，使调度器和后端在执行之前就能分析整张图的依赖关系及中间结果的使用情况。</p>
+<p>如果三个投影分属不同的后端，哪些设备可以直接读取 <code>h</code>，哪些需要一份副本？每份数据所占的空间又何时可以复用？</p>
+<p>第四篇将从 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.0.0/src/llama-context.cpp#L3057-L3068"><code>graph_reserve()</code> 中的调度器调用</a>继续，讨论计算图的切分、跨后端的数据传输与内存规划。</p>
+
+  </div>
+</article>
+
+
+    <div class="blog-post-comments">
+        <div id="utterances_thread">
+            <noscript>Please enable JavaScript to view the comments.</noscript>
+        </div>
+    </div>
+
+
+        
+          <div id="footer-post-container">
+  <div id="footer-post">
+
+    <div id="nav-footer" style="display: none">
+      <ul>
+        
+          <li><a href="/">Home</a></li>
+        
+          <li><a href="/archives/">Writing</a></li>
+        
+          <li><a href="/categories/">Category</a></li>
+        
+          <li><a href="/about/">About</a></li>
+        
+          <li><a href="/search/">Search</a></li>
+        
+      </ul>
+    </div>
+
+    
+    
+      <div id="toc-footer" style="display: none">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E8%AE%BE%E8%AE%A1"><span class="toc-number">1.</span> <span class="toc-text">逻辑计算图的设计</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%A8%A1%E5%9E%8B%E4%B8%8E%E8%AE%A1%E7%AE%97%E5%90%8E%E7%AB%AF%E7%9A%84%E8%A7%A3%E8%80%A6"><span class="toc-number">1.1.</span> <span class="toc-text">模型与计算后端的解耦</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%9C%89%E5%90%91%E6%97%A0%E7%8E%AF%E5%9B%BE%E4%B8%8E%E6%95%B0%E6%8D%AE%E4%BE%9D%E8%B5%96"><span class="toc-number">1.2.</span> <span class="toc-text">有向无环图与数据依赖</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E8%A1%A8%E7%A4%BA"><span class="toc-number">2.</span> <span class="toc-text">逻辑计算图的表示</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%BC%A0%E9%87%8F%E4%B8%8E%E8%AE%A1%E7%AE%97%E8%8A%82%E7%82%B9"><span class="toc-number">2.1.</span> <span class="toc-text">张量与计算节点</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E6%95%B0%E6%8D%AE%E7%BB%93%E6%9E%84"><span class="toc-number">2.2.</span> <span class="toc-text">计算图的数据结构</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E6%9E%84%E5%BB%BA"><span class="toc-number">3.</span> <span class="toc-text">逻辑计算图的构建</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%9E%84%E5%9B%BE%E6%97%B6%E6%9C%BA%E4%B8%8E%E5%AF%B9%E8%B1%A1%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">3.1.</span> <span class="toc-text">构图时机与对象生命周期</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E%E6%A8%A1%E5%9E%8B%E5%AE%9A%E4%B9%89%E5%88%B0%E5%BC%A0%E9%87%8F%E4%BE%9D%E8%B5%96"><span class="toc-number">3.2.</span> <span class="toc-text">从模型定义到张量依赖</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BE%9D%E8%B5%96%E9%81%8D%E5%8E%86%E4%B8%8E%E6%8B%93%E6%89%91%E6%8E%92%E5%BA%8F"><span class="toc-number">3.3.</span> <span class="toc-text">依赖遍历与拓扑排序</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%8F%90%E5%89%8D%E5%85%A5%E5%9B%BE%E7%9A%84%E4%BD%9C%E7%94%A8"><span class="toc-number">3.4.</span> <span class="toc-text">提前入图的作用</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%BB%E8%BE%91%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%A4%8D%E7%94%A8"><span class="toc-number">4.</span> <span class="toc-text">逻辑计算图的复用</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E5%A4%8D%E7%94%A8%E7%9A%84%E6%84%8F%E4%B9%89"><span class="toc-number">4.1.</span> <span class="toc-text">计算图复用的意义</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%A4%8D%E7%94%A8%E6%9D%A1%E4%BB%B6"><span class="toc-number">4.2.</span> <span class="toc-text">计算图的复用条件</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%8E%E5%88%86%E6%9E%90"><span class="toc-number">5.</span> <span class="toc-text">实验与分析</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%80-%E4%BB%8E%E5%93%AA%E4%B8%80%E6%AD%A5%E5%BC%80%E5%A7%8B%E5%A4%8D%E7%94%A8"><span class="toc-number">5.1.</span> <span class="toc-text">实验一　从哪一步开始复用</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%BA%8C-%E5%A4%8D%E7%94%A8%E5%AF%B9%E5%8D%95%E6%AD%A5%E8%80%97%E6%97%B6%E7%9A%84%E5%BD%B1%E5%93%8D"><span class="toc-number">5.2.</span> <span class="toc-text">实验二　复用对单步耗时的影响</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93%E4%B8%8E%E9%97%AE%E9%A2%98"><span class="toc-number">6.</span> <span class="toc-text">总结与问题</span></a></li></ol>
+      </div>
+    
+
+    <div id="share-footer" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-on-device-inference-03-graph/"><i class="fab fa-facebook fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-on-device-inference-03-graph/&text=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-twitter fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-linkedin fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-on-device-inference-03-graph/&is_video=false&description=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-pinterest fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图&body=Check out this article: http://example.com/llama-cpp-on-device-inference-03-graph/"><i class="fa-solid fa-envelope fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-get-pocket fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-reddit fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-stumbleupon fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-on-device-inference-03-graph/&title=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-digg fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-on-device-inference-03-graph/&name=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图&description="><i class="fab fa-tumblr fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-on-device-inference-03-graph/&t=端侧大模型推理引擎剖析（三）｜从模型到逻辑计算图"><i class="fab fa-hacker-news fa-lg" aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+
+    <div id="actions-footer">
+        <a id="menu" class="icon" href="#" onclick="$('#nav-footer').toggle();return false;"><i class="fa-solid fa-bars fa-lg" aria-hidden="true"></i> Menu</a>
+        
+          <a id="toc" class="icon" href="#" onclick="$('#toc-footer').toggle();return false;"><i class="fa-solid fa-list fa-lg" aria-hidden="true"></i> TOC</a>
+        
+        <a id="share" class="icon" href="#" onclick="$('#share-footer').toggle();return false;"><i class="fa-solid fa-share-alt fa-lg" aria-hidden="true"></i> Share</a>
+        <a id="top" style="display:none" class="icon" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up fa-lg" aria-hidden="true"></i> Top</a>
+    </div>
+
+  </div>
+</div>
+
+        
+        <footer id="footer">
+  <div class="footer-left">
+    Copyright &copy;
+    
+    
+    2018-2026
+    <a target="_blank" rel="noopener" href="https://bdwms.site">bdwms<a>
+  </div>
+  <div class="footer-right">
+    <nav>
+      <ul>
+          <li><a target="_blank" rel="noopener" href="https://beian.miit.gov.cn/">皖ICP备18025933号-3</a></li>
+      </ul>
+    </nav>
+  </div>
+</footer>
+
+    </div>
+    <!-- styles -->
+
+
+ 
+  <link
+    rel="preload"
+    href="/lib/font-awesome/css/all.min.css"
+    as="style"
+    onload="this.onload=null;this.rel='stylesheet'"
+  />
+  <noscript
+    ><link
+      rel="stylesheet"
+      href="/lib/font-awesome/css/all.min.css"
+  /></noscript>
+
+
+    <!-- jquery -->
+
+  
+<script src="/lib/jquery/jquery.min.js"></script>
+
+
+
+
+
+<!-- clipboard -->
+
+  
+    
+<script src="/lib/clipboard/clipboard.min.js"></script>
+
+  
+  <script type="text/javascript">
+  $(function() {
+    // copy-btn HTML
+    var btn = "<span class=\"btn-copy tooltipped tooltipped-sw\" aria-label=\"Copy to clipboard!\">";
+    btn += '<i class="fa-regular fa-clone"></i>';
+    btn += '</span>';
+    // mount it!
+    $(".highlight table").before(btn);
+    var clip = new ClipboardJS('.btn-copy', {
+      text: function(trigger) {
+        return Array.from(trigger.nextElementSibling.querySelectorAll('.code')).reduce((str,it)=>str+it.innerText+'\n','')
+      }
+    });
+    clip.on('success', function(e) {
+      e.trigger.setAttribute('aria-label', "Copied!");
+      e.clearSelection();
+    })
+  })
+  </script>
+
+
+<script src="/js/main.js"></script>
+
+<!-- search -->
+
+<!-- Baidu Analytics -->
+
+<!-- Cloudflare Analytics -->
+
+<!-- Disqus Comments -->
+
+<!-- utterances Comments -->
+
+    <script type="text/javascript">
+      var utterances_repo = 'birdmanwings/birdmanwings.github.io';
+      var utterances_issue_term = 'pathname';
+      var utterances_label = 'Comment';
+      var utterances_theme = 'github-dark';
+
+      (function(){
+          var script = document.createElement('script');
+
+          script.src = 'https://utteranc.es/client.js';
+          script.setAttribute('repo', utterances_repo);
+          script.setAttribute('issue-term', 'pathname');
+          script.setAttribute('label', utterances_label);
+          script.setAttribute('theme', utterances_theme);
+          script.setAttribute('crossorigin', 'anonymous');
+          script.async = true;
+          (document.getElementById('utterances_thread')).appendChild(script);
+      }());
+  </script>
+
+</body>
+</html>
