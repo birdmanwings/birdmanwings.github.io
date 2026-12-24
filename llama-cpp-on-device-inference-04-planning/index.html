@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang=en>
+<head>
+    <!-- so meta -->
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="HandheldFriendly" content="True">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5" />
+    <meta name="description" content="每个算子都选择最快的后端，整张计算图的执行时间就最短吗？  异构计算下的图调度计算与传输的代价假设三个连续的算子都在独立 GPU 上执行。若将中间的算子移到 CPU 上，就可能需要把输入从显存读回主机内存，再将结果传回显存。即使 CPU 执行这个算子更快，节省的计算时间也未必足以抵消两次传输的开销。 第三篇中的逻辑计算图（ggml_cgraph）描述了算子之间的数据依赖。决定算子在哪里执行，还需">
+<meta property="og:type" content="article">
+<meta property="og:title" content="端侧大模型推理引擎剖析（四）｜计算图的调度与切分">
+<meta property="og:url" content="http://example.com/llama-cpp-on-device-inference-04-planning/index.html">
+<meta property="og:site_name" content="BDWMS">
+<meta property="og:description" content="每个算子都选择最快的后端，整张计算图的执行时间就最短吗？  异构计算下的图调度计算与传输的代价假设三个连续的算子都在独立 GPU 上执行。若将中间的算子移到 CPU 上，就可能需要把输入从显存读回主机内存，再将结果传回显存。即使 CPU 执行这个算子更快，节省的计算时间也未必足以抵消两次传输的开销。 第三篇中的逻辑计算图（ggml_cgraph）描述了算子之间的数据依赖。决定算子在哪里执行，还需">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-ec912bcab9.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-e0944570a7.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-15094970b1.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-4cb73ff5ea.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-6ee8f22d58.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-d1c3b10c08.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-f0a47e7e42.svg">
+<meta property="og:image" content="http://example.com/images/diagrams/generated/mermaid-a879c2334d.svg">
+<meta property="article:published_time" content="2026-12-24T15:13:52.000Z">
+<meta property="article:modified_time" content="2026-12-24T15:15:24.659Z">
+<meta property="article:author" content="bdwms">
+<meta property="article:tag" content="ggml">
+<meta property="article:tag" content="图调度">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="http://example.com/images/diagrams/generated/mermaid-ec912bcab9.svg">
+    
+    
+      
+        
+          <link rel="shortcut icon" href="/images/favicon.ico">
+        
+      
+      
+        
+          <link rel="icon" type="image/png" href="/images/favicon-192x192.png" sizes="192x192">
+        
+      
+      
+        
+          <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon.png">
+        
+      
+    
+    <!-- title -->
+    <title>端侧大模型推理引擎剖析（四）｜计算图的调度与切分</title>
+    <!-- async scripts -->
+    <!-- Google Analytics -->
+
+  <script async src="https://www.googletagmanager.com/gtag/js?id=UA-188330730-1"></script>
+  <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      gtag('js', new Date());
+      gtag('config', 'UA-188330730-1');
+  </script>
+
+
+    <!-- Umami Analytics -->
+
+
+    <!-- styles -->
+    
+<link rel="stylesheet" href="/css/style.css">
+
+    <!-- persian styles -->
+    
+    <!-- rss -->
+    
+    
+	<!-- mathjax -->
+	
+<!-- hexo injector head_end start --><link rel="stylesheet" href="/css/diagrams.css"><!-- hexo injector head_end end --><meta name="generator" content="Hexo 5.4.2"></head>
+
+<body class="max-width mx-auto px3 ltr">
+    
+      <div id="header-post">
+  <a id="menu-icon" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="menu-icon-tablet" href="#" aria-label="Menu"><i class="fa-solid fa-bars fa-lg"></i></a>
+  <a id="top-icon-tablet" href="#" aria-label="Top" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');" style="display:none;"><i class="fa-solid fa-chevron-up fa-lg"></i></a>
+  <span id="menu">
+    <span id="nav">
+      <ul>
+        <!--
+       --><li><a href="/">Home</a></li><!--
+     --><!--
+       --><li><a href="/archives/">Writing</a></li><!--
+     --><!--
+       --><li><a href="/categories/">Category</a></li><!--
+     --><!--
+       --><li><a href="/about/">About</a></li><!--
+     --><!--
+       --><li><a href="/search/">Search</a></li><!--
+     -->
+      </ul>
+    </span>
+    <br/>
+    <span id="actions">
+      <ul>
+        
+        
+        <li><a class="icon" aria-label="Next post" href="/llama-cpp-on-device-inference-03-graph/"><i class="fa-solid fa-chevron-right" aria-hidden="true" onmouseover="$('#i-next').toggle();" onmouseout="$('#i-next').toggle();"></i></a></li>
+        
+        <li><a class="icon" aria-label="Back to top" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up" aria-hidden="true" onmouseover="$('#i-top').toggle();" onmouseout="$('#i-top').toggle();"></i></a></li>
+        <li><a class="icon" aria-label="Share post" href="#"><i class="fa-solid fa-share-alt" aria-hidden="true" onmouseover="$('#i-share').toggle();" onmouseout="$('#i-share').toggle();" onclick="$('#share').toggle();return false;"></i></a></li>
+      </ul>
+      <span id="i-prev" class="info" style="display:none;">Previous post</span>
+      <span id="i-next" class="info" style="display:none;">Next post</span>
+      <span id="i-top" class="info" style="display:none;">Back to top</span>
+      <span id="i-share" class="info" style="display:none;">Share post</span>
+    </span>
+    <br/>
+    <div id="share" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-on-device-inference-04-planning/"><i class="fab fa-facebook " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-on-device-inference-04-planning/&text=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-twitter " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-linkedin " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-on-device-inference-04-planning/&is_video=false&description=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-pinterest " aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=端侧大模型推理引擎剖析（四）｜计算图的调度与切分&body=Check out this article: http://example.com/llama-cpp-on-device-inference-04-planning/"><i class="fa-solid fa-envelope " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-get-pocket " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-reddit " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-stumbleupon " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-digg " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-on-device-inference-04-planning/&name=端侧大模型推理引擎剖析（四）｜计算图的调度与切分&description="><i class="fab fa-tumblr " aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-on-device-inference-04-planning/&t=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-hacker-news " aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+    
+    
+      <div id="toc">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BC%82%E6%9E%84%E8%AE%A1%E7%AE%97%E4%B8%8B%E7%9A%84%E5%9B%BE%E8%B0%83%E5%BA%A6"><span class="toc-number">1.</span> <span class="toc-text">异构计算下的图调度</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E4%B8%8E%E4%BC%A0%E8%BE%93%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">1.1.</span> <span class="toc-text">计算与传输的代价</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%AF%E5%8F%91%E5%BC%8F%E8%B0%83%E5%BA%A6%E7%9A%84%E4%BE%9D%E6%8D%AE"><span class="toc-number">1.2.</span> <span class="toc-text">启发式调度的依据</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%88%87%E5%88%86"><span class="toc-number">2.</span> <span class="toc-text">计算图的切分</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%88%9D%E5%A7%8B%E5%90%8E%E7%AB%AF%E5%88%86%E9%85%8D%EF%BC%88Pass-1%EF%BC%89"><span class="toc-number">2.1.</span> <span class="toc-text">初始后端分配（Pass 1）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8F%8C%E5%90%91%E6%89%A9%E5%B1%95%EF%BC%88Pass-2%EF%BC%89"><span class="toc-number">2.2.</span> <span class="toc-text">双向扩展（Pass 2）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%8E%E7%AB%AF%E5%BD%92%E5%B1%9E%E7%9A%84%E4%BF%AE%E6%AD%A3%EF%BC%88Pass-3%E3%80%814%EF%BC%89"><span class="toc-number">2.3.</span> <span class="toc-text">后端归属的修正（Pass 3、4）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AD%90%E5%9B%BE%E5%88%87%E5%88%86%E4%B8%8E%E8%B7%A8%E5%90%8E%E7%AB%AF%E8%BE%93%E5%85%A5%EF%BC%88Pass-5%E3%80%816%EF%BC%89"><span class="toc-number">2.4.</span> <span class="toc-text">子图切分与跨后端输入（Pass 5、6）</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E5%90%91%E5%86%85%E5%AD%98%E8%A7%84%E5%88%92%E7%9A%84%E8%AE%A1%E7%AE%97%E5%9B%BE"><span class="toc-number">3.</span> <span class="toc-text">面向内存规划的计算图</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B7%A8%E5%90%8E%E7%AB%AF%E5%A4%8D%E5%88%B6%E7%9A%84%E4%BE%9D%E8%B5%96"><span class="toc-number">3.1.</span> <span class="toc-text">跨后端复制的依赖</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%AE%97%E5%AD%90%E8%9E%8D%E5%90%88%E4%B8%8E%E8%BE%93%E5%85%A5%E7%9A%84%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">3.2.</span> <span class="toc-text">算子融合与输入的生命周期</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B0%83%E5%BA%A6%E5%99%A8%E7%9A%84%E5%88%87%E5%88%86%E7%BB%93%E6%9E%9C"><span class="toc-number">3.3.</span> <span class="toc-text">调度器的切分结果</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%8E%E5%88%86%E6%9E%90"><span class="toc-number">4.</span> <span class="toc-text">实验与分析</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E-1269-%E5%88%B0-1503%EF%BC%8C%E5%A4%9A%E5%87%BA%E7%9A%84-234-%E4%B8%AA%E8%8A%82%E7%82%B9%E6%98%AF%E4%BB%80%E4%B9%88%EF%BC%9F"><span class="toc-number">4.1.</span> <span class="toc-text">从 1269 到 1503，多出的 234 个节点是什么？</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B7%A8%E5%90%8E%E7%AB%AF%E5%A4%8D%E5%88%B6%E7%9A%84-18-%E4%B8%AA%E8%8A%82%E7%82%B9"><span class="toc-number">4.2.</span> <span class="toc-text">跨后端复制的 18 个节点</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%AE%97%E5%AD%90%E8%9E%8D%E5%90%88%E7%9A%84-216-%E4%B8%AA%E4%BE%9D%E8%B5%96%E8%8A%82%E7%82%B9"><span class="toc-number">4.3.</span> <span class="toc-text">算子融合的 216 个依赖节点</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93%E4%B8%8E%E9%97%AE%E9%A2%98"><span class="toc-number">5.</span> <span class="toc-text">总结与问题</span></a></li></ol>
+      </div>
+    
+  </span>
+</div>
+
+    
+    <div class="content index py4 ">
+        
+        <article class="post h-entry" itemscope itemtype="http://schema.org/BlogPosting">
+  <header>
+    
+    <h1 class="posttitle p-name" itemprop="name headline">
+        端侧大模型推理引擎剖析（四）｜计算图的调度与切分
+    </h1>
+
+
+
+    <div class="meta">
+      <span class="author p-author h-card" itemprop="author" itemscope itemtype="http://schema.org/Person">
+        <span class="p-name" itemprop="name">bdwms</span>
+      </span>
+      
+    <div class="postdate">
+      
+        <time datetime="2026-12-24T15:13:52.000Z" class="dt-published" itemprop="datePublished">2026-12-24</time>
+        
+      
+    </div>
+
+
+      
+    <div class="article-category">
+        <i class="fa-solid fa-archive"></i>
+        <a class="category-link" href="/categories/llama-cpp/">llama.cpp</a>
+    </div>
+
+
+      
+    <div class="article-tag">
+        <i class="fa-solid fa-tag"></i>
+        <a class="p-category" href="/tags/ggml/" rel="tag">ggml</a>, <a class="p-category" href="/tags/%E5%9B%BE%E8%B0%83%E5%BA%A6/" rel="tag">图调度</a>
+    </div>
+
+
+    </div>
+  </header>
+  
+
+  <div class="content e-content" itemprop="articleBody">
+    <blockquote>
+<p>每个算子都选择最快的后端，整张计算图的执行时间就最短吗？</p>
+</blockquote>
+<h2 id="异构计算下的图调度"><a href="#异构计算下的图调度" class="headerlink" title="异构计算下的图调度"></a>异构计算下的图调度</h2><h3 id="计算与传输的代价"><a href="#计算与传输的代价" class="headerlink" title="计算与传输的代价"></a>计算与传输的代价</h3><p>假设三个连续的算子都在独立 GPU 上执行。若将中间的算子移到 CPU 上，就可能需要把输入从显存读回主机内存，再将结果传回显存。即使 CPU 执行这个算子更快，节省的计算时间也未必足以抵消两次传输的开销。</p>
+<p><a target="_blank" rel="noopener" href="https://bdwms.site/llama-cpp-on-device-inference-03-graph/">第三篇</a>中的逻辑计算图（<code>ggml_cgraph</code>）描述了算子之间的数据依赖。决定算子在哪里执行，还需回答三个问题。</p>
+<ul>
+<li>对于给定的数据类型、形状和布局，后端能否执行这个算子？</li>
+<li>后端是否支持输入所在的缓冲区类型（<code>buft</code>），能否直接读取数据？</li>
+<li>若需要复制，计算上的收益能否抵消传输和同步的开销？</li>
+</ul>
+<p>前两项可以分别向后端查询 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/include/ggml-backend.h#L113-L115"><code>supports_op</code> 和 <code>supports_buft</code></a>。第三项则涉及整段计算的耗时。</p>
+<p>串行执行时，可将计算与传输的时间相加。前者取决于运算量及后端实际能发挥的算力和内存带宽，后者可按 <code>启动开销 + 传输数据量 / 有效带宽</code> 粗略估算。若传输和计算能够重叠，还要扣除重叠的时间。</p>
+<h3 id="启发式调度的依据"><a href="#启发式调度的依据" class="headerlink" title="启发式调度的依据"></a>启发式调度的依据</h3><p>即便能够准确估算每个算子的耗时，随着节点增加，可行的划分方案也会迅速增多。输入形状、设备负载和可用带宽一旦变化，原来的最优划分未必仍然适用。</p>
+<p>权重的存放位置则相对稳定。Transformer 中的 Attention 和 FFN 在每次前向计算中都会用到大块矩阵权重。这些权重通常在<a target="_blank" rel="noopener" href="https://bdwms.site/llama-cpp-on-device-inference-02-loading/">模型加载</a>时就已确定位置，若每生成一个 token 都要搬运一次，传输开销便会反复产生。</p>
+<p>ggml 以此为依据，优先为依赖权重的算子选择能直接访问权重的后端，再尝试将相邻算子分配给同一后端。这样既能减少权重的搬运，也无需逐一估算所有划分方案的耗时。</p>
+<p>第三篇提到，创建推理上下文时，<code>graph_reserve()</code> 会用模拟微批构建计算图。无论是<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2655-L2666">初始化时预留空间</a>，还是<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2697-L2714">推理时为新图分配空间</a>，调度器都要先切分计算图。</p>
+<p>下文以 llama.cpp v1.2.0 的 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1535-L1555"><code>ggml_backend_sched_split_graph()</code></a> 为例，讨论切分得到的两项结果。后端根据子图执行计算，分配器根据规划图安排内存。</p>
+<p><img src="/images/diagrams/generated/mermaid-ec912bcab9.svg" alt="diagram"></p>
+<h2 id="计算图的切分"><a href="#计算图的切分" class="headerlink" title="计算图的切分"></a>计算图的切分</h2><h3 id="初始后端分配（Pass-1）"><a href="#初始后端分配（Pass-1）" class="headerlink" title="初始后端分配（Pass 1）"></a>初始后端分配（Pass 1）</h3><p>假设调度器只有 CPU 和 GPU 两个后端，图中有一条由 A 到 G 组成的计算路径。两端的 A、G 已指定在 CPU 上执行。中间的 D 是一次矩阵乘法，权重存放在只有 GPU 能直接访问的显存中。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1556-L1574">Pass 1</a> 保留已有的指定。对于 D，调度器根据<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1417-L1446">权重所在的缓冲区</a>，按优先级查找<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1354-L1366">同时支持该缓冲区类型和矩阵乘法的后端</a>。本例中 GPU 满足这两个条件，因而 D 分给 GPU，其余未指定的节点暂时留空。</p>
+<h3 id="双向扩展（Pass-2）"><a href="#双向扩展（Pass-2）" class="headerlink" title="双向扩展（Pass 2）"></a>双向扩展（Pass 2）</h3><p>D 前后的 C、E 计算量较小，CPU 和 GPU 都能执行。假设 C 将输入展开为较大的张量，E 又将 D 的结果缩小。只让 GPU 执行 D，就要传入和传出两个大张量。若将 C、D、E 放在一起执行，传入的是展开前的数据，传回的是缩小后的结果。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1593-L1671">Pass 2</a> 沿节点数组做两次往返扫描。第一次暂不从优先级最低的后端（本例中的 CPU）向外扩展。第二次再让所有后端参与。图中箭头表示扫描方向。</p>
+<p><img src="/images/diagrams/generated/mermaid-e0944570a7.svg" alt="diagram"></p>
+<p>若一开始就从 A 向右扩展，扫描到 D 时，C 已分给了 CPU。暂缓 CPU 的扩展，调度器就可以先将 D 右侧的 E 分给 GPU，反向扫描时再将 C 分给 GPU。B、F 只支持 CPU，留到第二次往返时分配。</p>
+<p>这一步并未比较张量大小。若 C 的作用恰好相反，能将大张量缩小，扫描结果仍然相同。此时把 C 留在 CPU 上反而能减少传输量。</p>
+<h3 id="后端归属的修正（Pass-3、4）"><a href="#后端归属的修正（Pass-3、4）" class="headerlink" title="后端归属的修正（Pass 3、4）"></a>后端归属的修正（Pass 3、4）</h3><p>双向扫描只尝试沿用相邻节点的后端。假如一个仅支持 CPU 的算子夹在两个已分给 GPU 的节点之间，从两侧扩展都会跳过它。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1673-L1733">Pass 3</a> 为这些节点逐一检查可用后端。若有多个选择，调度器会根据已知的输入位置，优先选择能直接读取更多输入的后端。这样有助于减少复制次数，却未必能减少传输的总字节数。</p>
+<p>已经分配的节点也有调整的机会。例如，某次矩阵乘法沿用了前一节点的 CPU 后端，而优先级更高的 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-blas/ggml-blas.cpp#L384-L435">BLAS 后端</a> 也支持这次运算和全部输入。两者使用相同的缓冲区类型，调度器就可以改用 BLAS。</p>
+<p>为什么要求缓冲区类型相同？若输出改用另一种缓冲区，就得逐一检查后续使用该结果的算子能否直接读取它。ggml <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1673-L1679">保留原有的缓冲区类型</a>，省去了这次检查。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1734-L1776">Pass 4</a> 补齐剩余输入和视图的归属，同时检查原地运算的写回位置。视图与原张量共享存储，不能独立选择存放位置。对于原地运算，即使把输入复制到另一后端，更新副本也无法改变原张量的内容。因此所选后端还必须能写入原缓冲区。</p>
+<h3 id="子图切分与跨后端输入（Pass-5、6）"><a href="#子图切分与跨后端输入（Pass-5、6）" class="headerlink" title="子图切分与跨后端输入（Pass 5、6）"></a>子图切分与跨后端输入（Pass 5、6）</h3><p>本例中，<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1777-L1846">Pass 5</a> 沿节点数组在后端发生变化的位置切开，将七个节点分成三段。每段的执行后端、节点范围和需要准备的输入都记录在 <code>sched-&gt;splits</code> 中。</p>
+<p><img src="/images/diagrams/generated/mermaid-15094970b1.svg" alt="diagram"></p>
+<p>即使后端相同，遇到需要从其他后端复制的权重时，调度器也可能<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1805-L1827">另起一段</a>，以便复用上一段权重副本占用的空间。</p>
+<p>反过来，跨后端也未必需要复制。以 B 和 C 为例，若 GPU 支持 B 的输出缓冲区类型，C 就可以直接读取 B 的结果。否则，调度器为 GPU <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1855-L1910">创建副本张量 B′</a>，同时改动两处。</p>
+<ul>
+<li>在接收方的 <code>split-&gt;inputs</code> 中记录 B 与 B′ 的对应关系，供执行时复制数据。</li>
+<li>将 C 的输入指针 <code>src[0]</code> 从 B 改为 B′，使 GPU 上的运算直接引用副本。</li>
+</ul>
+<p>此时 B′ 只有张量描述。等到<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2399-L2422">执行子图</a>时，调度器才根据本轮计算需要安排复制。</p>
+<p><a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1921-L1958">Pass 6</a> 只在多副本模式下补全图输入。即使当前批次没有用到某个输入，也保留它在图中的位置，减少切换输入形式时的重新分配。</p>
+<h2 id="面向内存规划的计算图"><a href="#面向内存规划的计算图" class="headerlink" title="面向内存规划的计算图"></a>面向内存规划的计算图</h2><p>有了 <code>splits</code>，调度器已经知道每段计算交给哪个后端。但只看这些子图，分配器能否判断一块内存最早何时可以复用？</p>
+<p>仅凭逻辑图中张量的最后一次使用，未必能确定后端何时读完这块内存。跨后端复制会增加一次读取，算子融合则可能推迟读取结束的时间。</p>
+<p>后端只需执行各自的子图，分配器却需要看到跨越子图边界的完整依赖。为此，调度器另建一张内存规划图 <code>sched-&gt;graph</code>，按子图的执行顺序<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2049-L2114">将原有计算节点和补充的依赖排在一起</a>。</p>
+<p>两张图共用原有的计算节点。调度器把不同后端对存储的要求统一表达为张量之间的引用关系。分配器只需沿用原有的引用计数规则，无需了解各后端如何复制数据、融合算子。</p>
+<h3 id="跨后端复制的依赖"><a href="#跨后端复制的依赖" class="headerlink" title="跨后端复制的依赖"></a>跨后端复制的依赖</h3><p>回到 B 和 C 之间的边界。将 C 的 <code>src[0]</code> 改为 B′ 后，计算节点中已找不到对 B 的后续引用。但在 B′ 准备好之前，复制操作还要读取 B。</p>
+<p><img src="/images/diagrams/generated/mermaid-4cb73ff5ea.svg" alt="diagram"></p>
+<p>调度器在接收方子图之前<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2053-L2073">加入两个条目</a>。<code>input_dep</code> 通过 <code>src[0]</code> 补上对 B 的引用，防止源数据在复制前被覆盖。紧随其后的 <code>input_cpy</code> 就是副本 B′，分配器据此在子图开始时为它安排空间。</p>
+<p>图中的虚线只供分配器使用。实际复制由调度器根据 <code>split-&gt;inputs</code> 发起。</p>
+<h3 id="算子融合与输入的生命周期"><a href="#算子融合与输入的生命周期" class="headerlink" title="算子融合与输入的生命周期"></a>算子融合与输入的生命周期</h3><p>假设 B 没有其他使用者，复制完成后它的空间就可以回收。副本 B′ 又需要保留到哪一步？</p>
+<p>在 GPU 子图 C、D、E 中，只有 C 直接读取 B′。若三个算子分别执行，从 D 开始，分配器就可以把 B′ 的空间安排给其他张量。</p>
+<p>假设后端将 C 和 D 融合，边读取 B′，边写出 D 的结果。若分配器已经将 B′ 的空间分给 D 存放输出，写入的结果就可能覆盖尚未读完的输入。</p>
+<p><img src="/images/diagrams/generated/mermaid-6ee8f22d58.svg" alt="diagram"></p>
+<p>后端要等子图边界确定后，才知道哪些算子有机会一起执行。若等到提交计算时才发现输入与输出的地址冲突，就可能需要放弃融合或重新规划内存。</p>
+<p>因此，调度器在切分完成后、分配内存之前，将每段子图 <code>split-&gt;graph</code> 交给<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1984-L2011">后端的 <code>graph_optimize</code> 接口</a>。以 Metal 为例，后端通过 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-metal/ggml-metal-fusion.cpp#L949-L994"><code>add_alloc_dep</code></a> 声明候选融合的每个外部输入要保留到哪个节点。</p>
+<p>在上例中，B′ 至少要保留到 D 结束。调度器便在规划图中<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2096-L2114">紧接着 D 插入依赖节点 <code>dep</code></a>，让它再次引用 B′。</p>
+<p><img src="/images/diagrams/generated/mermaid-d1c3b10c08.svg" alt="diagram"></p>
+<p>实线表示规划图中的排列顺序。处理完 C，B′ 仍有一次引用。分配器为 D 安排空间时，B′ 因此仍然存活。直到处理 <code>dep</code>，这次引用才会<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-alloc.c#L854-L881">从计数中扣除</a>。后端收到的子图仍然只有 C、D、E。</p>
+<h3 id="调度器的切分结果"><a href="#调度器的切分结果" class="headerlink" title="调度器的切分结果"></a>调度器的切分结果</h3><p>切图完成时，<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1191-L1240"><code>ggml_backend_sched</code></a> 中与执行和内存规划直接相关的成员如下。</p>
+<table>
+<thead>
+<tr>
+<th>调度器成员</th>
+<th>记录的信息</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>splits</code>、<code>n_splits</code></td>
+<td>子图数组和子图数量。每段记录执行后端、节点范围和子图视图</td>
+</tr>
+<tr>
+<td><code>splits[i].inputs</code></td>
+<td>这一段需要准备的输入及副本，如从 B 复制到 B′</td>
+</tr>
+<tr>
+<td><code>graph</code></td>
+<td>覆盖所有子图的内存规划图，包含计算节点、副本、临时张量和补充的依赖</td>
+</tr>
+<tr>
+<td><code>node_backend_ids</code>、<code>leaf_backend_ids</code></td>
+<td>与规划图中节点、叶子张量逐一对应的后端编号</td>
+</tr>
+</tbody></table>
+<p>源码中的 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2049-L2054"><code>graph_copy</code></a> 是指向 <code>sched-&gt;graph</code> 的局部指针。预留内存时，调度器通过 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2655-L2669"><code>ggml_gallocr_reserve_n()</code></a> 将规划图和两组后端编号交给图分配器。实际执行时，提交给后端的是 <code>splits</code> 中的子图。</p>
+<h2 id="实验与分析"><a href="#实验与分析" class="headerlink" title="实验与分析"></a>实验与分析</h2><h3 id="从-1269-到-1503，多出的-234-个节点是什么？"><a href="#从-1269-到-1503，多出的-234-个节点是什么？" class="headerlink" title="从 1269 到 1503，多出的 234 个节点是什么？"></a>从 1269 到 1503，多出的 234 个节点是什么？</h3><p>笔者在 Mac mini（Apple M6）上用 <code>llama-simple</code> 加载 Qwen3-4B Q4_K_M，设置 <code>-ngl 99 -n 3</code>，输入 <code>Hello my name is</code>。以下只观察首次 Prefill（4 个 token）。</p>
+<p>用 LLDB 在<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L2116-L2121">切图完成处</a>暂停。逻辑图的 1269 个节点分属 CPU（2 个）和 Metal（1267 个）两个子图。CPU 子图中有一个节点属于未选中的分支，本轮未执行。</p>
+<p>比对张量指针可见，规划图 <code>sched-&gt;graph</code> 从 1269 个节点扩充到 1503 个，新增的 234 个节点均为 <code>GGML_OP_NONE</code>。以下编号取自规划图。</p>
+<h3 id="跨后端复制的-18-个节点"><a href="#跨后端复制的-18-个节点" class="headerlink" title="跨后端复制的 18 个节点"></a>跨后端复制的 18 个节点</h3><p>CPU 查表得到的 <code>embd</code> 对应前文的 B，Metal 上的副本 <code>MTL0#embd#0</code> 对应 B′。</p>
+<p><img src="/images/diagrams/generated/mermaid-f0a47e7e42.svg" alt="diagram"></p>
+<p>节点 8 保留对 <code>embd</code> 的引用，节点 9 是供节点 21 读取的副本。Metal 子图共有 9 个这样的输入，规划图增加了 9 对节点。</p>
+<p>本轮在 <a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-metal/ggml-metal-device.m#L2480-L2484">Metal 共享缓冲区的 <code>memcpy</code></a> 处观察到 6 次复制，其中 <code>embd</code> 占 40 KiB。另 3 个输入属于<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-backend.cpp#L1899-L1910">未选中的分支</a>，只参与规划。</p>
+<h3 id="算子融合的-216-个依赖节点"><a href="#算子融合的-216-个依赖节点" class="headerlink" title="算子融合的 216 个依赖节点"></a>算子融合的 216 个依赖节点</h3><p>第 0 层 FFN 中，节点 60 读取激活 X 和权重 W，节点 61 将矩阵乘法的结果与残差 R 相加。</p>
+<p><img src="/images/diagrams/generated/mermaid-a879c2334d.svg" alt="diagram"></p>
+<p>Metal 将这两步融合后，写出结果时仍可能有线程在读取 X。紧随节点 61 的 <code>dep</code>（节点 62）同时引用 W、X、R，防止分配器提前复用 X 的空间。</p>
+<p>本轮匹配到 145 组 <code>RMS_NORM + MUL</code> 和 71 组 <code>MUL_MAT + ADD</code>，每组增加一个 <code>dep</code>。加上跨后端复制的 18 个节点，合计 234 个。</p>
+<p>Metal 日志显示，216 组候选中实际融合了 215 组。规划时先保留输入，执行时再根据输入形状和内存布局<a target="_blank" rel="noopener" href="https://github.com/ggml-org/llama.cpp/blob/v1.2.0/ggml/src/ggml-metal/ggml-metal-fusion.cpp#L791-L827">决定是否融合</a>。</p>
+<h2 id="总结与问题"><a href="#总结与问题" class="headerlink" title="总结与问题"></a>总结与问题</h2><p>回到开篇的问题。即使 CPU 单独执行 C 和 E 更快，将它们和 D 一起放在 GPU 上，也可能因两次传输的数据量都变小而缩短总耗时。</p>
+<p>ggml 从权重的位置出发，沿节点数组扩展并修正后端归属。<code>splits</code> 确定计算的分工与数据的流向，<code>sched-&gt;graph</code> 补充复制和融合所需的依赖，让分配器知道各个输入至少要保留到哪一步。</p>
+<blockquote>
+<p>若模型结构和目标硬件已知，哪些调度决策可以提前确定？笔者将另文结合 <a target="_blank" rel="noopener" href="https://github.com/Niko1221/Strata">Strata</a> 和 <a target="_blank" rel="noopener" href="https://github.com/ashhart/TensorFold">TensorFold</a> 的专用执行路径，讨论这一取舍。</p>
+</blockquote>
+<p>有了规划图，<code>ggml_gallocr</code> 如何判断哪些张量可以共用一段空间？各后端又需要预留多大的缓冲区？</p>
+<p>第五篇将围绕这两个问题讨论内存规划与空间复用。</p>
+
+  </div>
+</article>
+
+
+    <div class="blog-post-comments">
+        <div id="utterances_thread">
+            <noscript>Please enable JavaScript to view the comments.</noscript>
+        </div>
+    </div>
+
+
+        
+          <div id="footer-post-container">
+  <div id="footer-post">
+
+    <div id="nav-footer" style="display: none">
+      <ul>
+        
+          <li><a href="/">Home</a></li>
+        
+          <li><a href="/archives/">Writing</a></li>
+        
+          <li><a href="/categories/">Category</a></li>
+        
+          <li><a href="/about/">About</a></li>
+        
+          <li><a href="/search/">Search</a></li>
+        
+      </ul>
+    </div>
+
+    
+    
+      <div id="toc-footer" style="display: none">
+        <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BC%82%E6%9E%84%E8%AE%A1%E7%AE%97%E4%B8%8B%E7%9A%84%E5%9B%BE%E8%B0%83%E5%BA%A6"><span class="toc-number">1.</span> <span class="toc-text">异构计算下的图调度</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E4%B8%8E%E4%BC%A0%E8%BE%93%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">1.1.</span> <span class="toc-text">计算与传输的代价</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%AF%E5%8F%91%E5%BC%8F%E8%B0%83%E5%BA%A6%E7%9A%84%E4%BE%9D%E6%8D%AE"><span class="toc-number">1.2.</span> <span class="toc-text">启发式调度的依据</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E8%AE%A1%E7%AE%97%E5%9B%BE%E7%9A%84%E5%88%87%E5%88%86"><span class="toc-number">2.</span> <span class="toc-text">计算图的切分</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%88%9D%E5%A7%8B%E5%90%8E%E7%AB%AF%E5%88%86%E9%85%8D%EF%BC%88Pass-1%EF%BC%89"><span class="toc-number">2.1.</span> <span class="toc-text">初始后端分配（Pass 1）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8F%8C%E5%90%91%E6%89%A9%E5%B1%95%EF%BC%88Pass-2%EF%BC%89"><span class="toc-number">2.2.</span> <span class="toc-text">双向扩展（Pass 2）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%90%8E%E7%AB%AF%E5%BD%92%E5%B1%9E%E7%9A%84%E4%BF%AE%E6%AD%A3%EF%BC%88Pass-3%E3%80%814%EF%BC%89"><span class="toc-number">2.3.</span> <span class="toc-text">后端归属的修正（Pass 3、4）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AD%90%E5%9B%BE%E5%88%87%E5%88%86%E4%B8%8E%E8%B7%A8%E5%90%8E%E7%AB%AF%E8%BE%93%E5%85%A5%EF%BC%88Pass-5%E3%80%816%EF%BC%89"><span class="toc-number">2.4.</span> <span class="toc-text">子图切分与跨后端输入（Pass 5、6）</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E5%90%91%E5%86%85%E5%AD%98%E8%A7%84%E5%88%92%E7%9A%84%E8%AE%A1%E7%AE%97%E5%9B%BE"><span class="toc-number">3.</span> <span class="toc-text">面向内存规划的计算图</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B7%A8%E5%90%8E%E7%AB%AF%E5%A4%8D%E5%88%B6%E7%9A%84%E4%BE%9D%E8%B5%96"><span class="toc-number">3.1.</span> <span class="toc-text">跨后端复制的依赖</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%AE%97%E5%AD%90%E8%9E%8D%E5%90%88%E4%B8%8E%E8%BE%93%E5%85%A5%E7%9A%84%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">3.2.</span> <span class="toc-text">算子融合与输入的生命周期</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B0%83%E5%BA%A6%E5%99%A8%E7%9A%84%E5%88%87%E5%88%86%E7%BB%93%E6%9E%9C"><span class="toc-number">3.3.</span> <span class="toc-text">调度器的切分结果</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%AE%9E%E9%AA%8C%E4%B8%8E%E5%88%86%E6%9E%90"><span class="toc-number">4.</span> <span class="toc-text">实验与分析</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%8E-1269-%E5%88%B0-1503%EF%BC%8C%E5%A4%9A%E5%87%BA%E7%9A%84-234-%E4%B8%AA%E8%8A%82%E7%82%B9%E6%98%AF%E4%BB%80%E4%B9%88%EF%BC%9F"><span class="toc-number">4.1.</span> <span class="toc-text">从 1269 到 1503，多出的 234 个节点是什么？</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B7%A8%E5%90%8E%E7%AB%AF%E5%A4%8D%E5%88%B6%E7%9A%84-18-%E4%B8%AA%E8%8A%82%E7%82%B9"><span class="toc-number">4.2.</span> <span class="toc-text">跨后端复制的 18 个节点</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%AE%97%E5%AD%90%E8%9E%8D%E5%90%88%E7%9A%84-216-%E4%B8%AA%E4%BE%9D%E8%B5%96%E8%8A%82%E7%82%B9"><span class="toc-number">4.3.</span> <span class="toc-text">算子融合的 216 个依赖节点</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93%E4%B8%8E%E9%97%AE%E9%A2%98"><span class="toc-number">5.</span> <span class="toc-text">总结与问题</span></a></li></ol>
+      </div>
+    
+
+    <div id="share-footer" style="display: none">
+      <ul>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.facebook.com/sharer.php?u=http://example.com/llama-cpp-on-device-inference-04-planning/"><i class="fab fa-facebook fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://twitter.com/share?url=http://example.com/llama-cpp-on-device-inference-04-planning/&text=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-twitter fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.linkedin.com/shareArticle?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-linkedin fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://pinterest.com/pin/create/bookmarklet/?url=http://example.com/llama-cpp-on-device-inference-04-planning/&is_video=false&description=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-pinterest fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" href="mailto:?subject=端侧大模型推理引擎剖析（四）｜计算图的调度与切分&body=Check out this article: http://example.com/llama-cpp-on-device-inference-04-planning/"><i class="fa-solid fa-envelope fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://getpocket.com/save?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-get-pocket fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://reddit.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-reddit fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.stumbleupon.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-stumbleupon fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://digg.com/submit?url=http://example.com/llama-cpp-on-device-inference-04-planning/&title=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-digg fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="http://www.tumblr.com/share/link?url=http://example.com/llama-cpp-on-device-inference-04-planning/&name=端侧大模型推理引擎剖析（四）｜计算图的调度与切分&description="><i class="fab fa-tumblr fa-lg" aria-hidden="true"></i></a></li>
+  <li><a class="icon" target="_blank" rel="noopener" href="https://news.ycombinator.com/submitlink?u=http://example.com/llama-cpp-on-device-inference-04-planning/&t=端侧大模型推理引擎剖析（四）｜计算图的调度与切分"><i class="fab fa-hacker-news fa-lg" aria-hidden="true"></i></a></li>
+</ul>
+
+    </div>
+
+    <div id="actions-footer">
+        <a id="menu" class="icon" href="#" onclick="$('#nav-footer').toggle();return false;"><i class="fa-solid fa-bars fa-lg" aria-hidden="true"></i> Menu</a>
+        
+          <a id="toc" class="icon" href="#" onclick="$('#toc-footer').toggle();return false;"><i class="fa-solid fa-list fa-lg" aria-hidden="true"></i> TOC</a>
+        
+        <a id="share" class="icon" href="#" onclick="$('#share-footer').toggle();return false;"><i class="fa-solid fa-share-alt fa-lg" aria-hidden="true"></i> Share</a>
+        <a id="top" style="display:none" class="icon" href="#" onclick="$('html, body').animate({ scrollTop: 0 }, 'fast');"><i class="fa-solid fa-chevron-up fa-lg" aria-hidden="true"></i> Top</a>
+    </div>
+
+  </div>
+</div>
+
+        
+        <footer id="footer">
+  <div class="footer-left">
+    Copyright &copy;
+    
+    
+    2018-2026
+    <a target="_blank" rel="noopener" href="https://bdwms.site">bdwms<a>
+  </div>
+  <div class="footer-right">
+    <nav>
+      <ul>
+          <li><a target="_blank" rel="noopener" href="https://beian.miit.gov.cn/">皖ICP备18025933号-3</a></li>
+      </ul>
+    </nav>
+  </div>
+</footer>
+
+    </div>
+    <!-- styles -->
+
+
+ 
+  <link
+    rel="preload"
+    href="/lib/font-awesome/css/all.min.css"
+    as="style"
+    onload="this.onload=null;this.rel='stylesheet'"
+  />
+  <noscript
+    ><link
+      rel="stylesheet"
+      href="/lib/font-awesome/css/all.min.css"
+  /></noscript>
+
+
+    <!-- jquery -->
+
+  
+<script src="/lib/jquery/jquery.min.js"></script>
+
+
+
+
+
+<!-- clipboard -->
+
+  
+    
+<script src="/lib/clipboard/clipboard.min.js"></script>
+
+  
+  <script type="text/javascript">
+  $(function() {
+    // copy-btn HTML
+    var btn = "<span class=\"btn-copy tooltipped tooltipped-sw\" aria-label=\"Copy to clipboard!\">";
+    btn += '<i class="fa-regular fa-clone"></i>';
+    btn += '</span>';
+    // mount it!
+    $(".highlight table").before(btn);
+    var clip = new ClipboardJS('.btn-copy', {
+      text: function(trigger) {
+        return Array.from(trigger.nextElementSibling.querySelectorAll('.code')).reduce((str,it)=>str+it.innerText+'\n','')
+      }
+    });
+    clip.on('success', function(e) {
+      e.trigger.setAttribute('aria-label', "Copied!");
+      e.clearSelection();
+    })
+  })
+  </script>
+
+
+<script src="/js/main.js"></script>
+
+<!-- search -->
+
+<!-- Baidu Analytics -->
+
+<!-- Cloudflare Analytics -->
+
+<!-- Disqus Comments -->
+
+<!-- utterances Comments -->
+
+    <script type="text/javascript">
+      var utterances_repo = 'birdmanwings/birdmanwings.github.io';
+      var utterances_issue_term = 'pathname';
+      var utterances_label = 'Comment';
+      var utterances_theme = 'github-dark';
+
+      (function(){
+          var script = document.createElement('script');
+
+          script.src = 'https://utteranc.es/client.js';
+          script.setAttribute('repo', utterances_repo);
+          script.setAttribute('issue-term', 'pathname');
+          script.setAttribute('label', utterances_label);
+          script.setAttribute('theme', utterances_theme);
+          script.setAttribute('crossorigin', 'anonymous');
+          script.async = true;
+          (document.getElementById('utterances_thread')).appendChild(script);
+      }());
+  </script>
+
+</body>
+</html>
